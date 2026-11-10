@@ -504,33 +504,42 @@ export default function App() {
           {/* Mobile Sticky Top Header (md:hidden) */}
           <div className="md:hidden sticky top-0 z-40 -mx-3 -mt-3 mb-3 bg-white px-3 py-2.5 border-b border-slate-200 shadow-xs">
             <div className="flex items-center justify-between gap-2">
-              {/* Brand & User switcher */}
-              <div className="flex items-center gap-2">
-                <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-teal-600 text-white shadow-2xs">
-                  <Layers className="w-4 h-4" />
+              {/* Brand Logo & User switcher */}
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white border border-slate-200 p-0.5 shadow-2xs overflow-hidden">
+                  <img
+                    src="/assets/aistudio/Screenshot_2026-11-10_at_16.56.12_a07b5ae4.png"
+                    alt="Aston GmbH"
+                    className="h-full w-full object-contain"
+                  />
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (activeUser === 'Pranjal') {
-                        setTargetSwitchUser('Shubham');
-                      } else {
-                        handleSwitchUserSuccess('Pranjal');
-                      }
-                    }}
-                    className="flex items-center gap-1 rounded-lg bg-teal-50 border border-teal-200 px-2.5 py-1 text-xs font-bold text-teal-800 active:scale-95 transition"
-                    title={`Switch user (current: ${activeUser})`}
-                  >
-                    <span className="h-1.5 w-1.5 rounded-full bg-teal-600" />
-                    <span>{activeUser}</span>
-                    {activeUser === 'Pranjal' && <Lock className="w-2.5 h-2.5 text-amber-500 ml-0.5" />}
-                  </button>
+                <div className="flex flex-col min-w-0">
+                  <span className="text-[11px] font-black tracking-tight text-slate-900 uppercase truncate">
+                    ASTON GMBH
+                  </span>
+                  <div className="flex items-center gap-1.5 mt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (activeUser === 'Pranjal') {
+                          setTargetSwitchUser('Shubham');
+                        } else {
+                          handleSwitchUserSuccess('Pranjal');
+                        }
+                      }}
+                      className="flex items-center gap-1 rounded-md bg-teal-50 border border-teal-200 px-2 py-0.5 text-[10px] font-bold text-teal-800 active:scale-95 transition"
+                      title={`Switch user (current: ${activeUser})`}
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full bg-teal-600" />
+                      <span>{activeUser}</span>
+                      {activeUser === 'Pranjal' && <Lock className="w-2.5 h-2.5 text-amber-500 ml-0.5" />}
+                    </button>
+                  </div>
                 </div>
               </div>
 
               {/* Quick Sync & Google Calendar Sync */}
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   onClick={handleTriggerSync}
@@ -566,44 +575,65 @@ export default function App() {
 
           {/* Desktop Streamlined Profile & Workspace Header (hidden md:flex) */}
           <div className="hidden md:flex mb-6 flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3.5">
-            <div className="flex items-center gap-3">
-              <span className="text-xs font-medium text-slate-500">Workspace:</span>
-              <div className="inline-flex items-center rounded-xl bg-white border border-slate-200 p-1 shadow-xs">
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (activeUser !== 'Pranjal') {
-                      handleSwitchUserSuccess('Pranjal');
-                    }
-                  }}
-                  className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium transition ${
-                    activeUser === 'Pranjal'
-                      ? 'bg-cyan-600 text-white shadow-xs font-semibold'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                  title="Switch to Pranjal"
-                >
-                  <span className={`h-1.5 w-1.5 rounded-full ${activeUser === 'Pranjal' ? 'bg-white' : 'bg-slate-300'}`} />
-                  <span>Pranjal</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (activeUser !== 'Shubham') {
-                      setTargetSwitchUser('Shubham');
-                    }
-                  }}
-                  className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium transition ${
-                    activeUser === 'Shubham'
-                      ? 'bg-cyan-600 text-white shadow-xs font-semibold'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                  title="Shubham (Protected by PIN 5678)"
-                >
-                  <span className={`h-1.5 w-1.5 rounded-full ${activeUser === 'Shubham' ? 'bg-white' : 'bg-slate-300'}`} />
-                  <span>Shubham</span>
-                  {activeUser !== 'Shubham' && <Lock className="w-2.5 h-2.5 text-amber-500" />}
-                </button>
+            <div className="flex items-center gap-4">
+              {/* Aston GmbH Top Brand Banner */}
+              <div className="flex items-center gap-3 pr-3 border-r border-slate-200">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-white border border-slate-200 p-1 shadow-xs overflow-hidden">
+                  <img
+                    src="/assets/aistudio/Screenshot_2026-11-10_at_16.56.12_a07b5ae4.png"
+                    alt="Aston GmbH Logo"
+                    className="h-full w-full object-contain"
+                  />
+                </div>
+                <div>
+                  <h2 className="text-sm font-black tracking-tight text-slate-900 uppercase">
+                    ASTON GMBH
+                  </h2>
+                  <p className="text-[11px] text-slate-500 font-medium">
+                    Quotation Follow-Up CRM
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-medium text-slate-500">Workspace:</span>
+                <div className="inline-flex items-center rounded-xl bg-white border border-slate-200 p-1 shadow-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (activeUser !== 'Pranjal') {
+                        handleSwitchUserSuccess('Pranjal');
+                      }
+                    }}
+                    className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium transition ${
+                      activeUser === 'Pranjal'
+                        ? 'bg-cyan-600 text-white shadow-xs font-semibold'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                    title="Switch to Pranjal"
+                  >
+                    <span className={`h-1.5 w-1.5 rounded-full ${activeUser === 'Pranjal' ? 'bg-white' : 'bg-slate-300'}`} />
+                    <span>Pranjal</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (activeUser !== 'Shubham') {
+                        setTargetSwitchUser('Shubham');
+                      }
+                    }}
+                    className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium transition ${
+                      activeUser === 'Shubham'
+                        ? 'bg-cyan-600 text-white shadow-xs font-semibold'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                    title="Shubham (Protected by PIN 5678)"
+                  >
+                    <span className={`h-1.5 w-1.5 rounded-full ${activeUser === 'Shubham' ? 'bg-white' : 'bg-slate-300'}`} />
+                    <span>Shubham</span>
+                    {activeUser !== 'Shubham' && <Lock className="w-2.5 h-2.5 text-amber-500" />}
+                  </button>
+                </div>
               </div>
             </div>
 

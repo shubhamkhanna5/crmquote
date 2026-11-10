@@ -62,17 +62,21 @@ export const Navigation: React.FC<NavigationProps> = ({
             <span className="h-3 w-3 rounded-full bg-[#27C93F] border border-black/10 inline-block shadow-2xs hover:opacity-80 transition cursor-pointer" />
           </div>
 
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-b from-[#007AFF] to-[#0051C7] text-white shadow-xs">
-              <Layers className="w-4 h-4" />
+          <div className="flex items-center gap-3">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-white border border-slate-200/80 p-1 shadow-xs overflow-hidden">
+              <img
+                src="/assets/aistudio/Screenshot_2026-11-10_at_16.56.12_a07b5ae4.png"
+                alt="Aston GmbH Logo"
+                className="h-full w-full object-contain"
+              />
             </div>
             <div className="min-w-0 flex-1">
               <h1 className="text-xs font-bold text-slate-900 tracking-tight truncate">
-                Quotation Queue
+                ASTON GMBH
               </h1>
               <p className="text-[11px] text-slate-500 truncate flex items-center gap-1">
                 <span className="inline-block h-1.5 w-1.5 rounded-full bg-[#34C759]" />
-                macOS Workspace
+                Quotation Queue
               </p>
             </div>
           </div>
