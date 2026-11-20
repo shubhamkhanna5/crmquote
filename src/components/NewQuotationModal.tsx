@@ -32,6 +32,7 @@ import {
 } from '../services/googleCalendar';
 import { useToast } from './Toast';
 import { api } from '../services/api';
+import { DateInputDDMMYYYY } from './DateInputDDMMYYYY';
 
 interface NewQuotationModalProps {
   isOpen: boolean;
@@ -82,7 +83,6 @@ export const NewQuotationModal: React.FC<NewQuotationModalProps> = ({
   const [contactNumber, setContactNumber] = useState('');
   const [quotationPrice, setQuotationPrice] = useState<string>('');
   const [quotationDate, setQuotationDate] = useState(todayStr);
-  const [quotationDateDisplay, setQuotationDateDisplay] = useState(() => formatDDMMYYYY(todayStr));
   const [senderName, setSenderName] = useState(
     activeUser && activeUser !== 'All' ? activeUser : 'Direct Sales'
   );
@@ -103,17 +103,12 @@ export const NewQuotationModal: React.FC<NewQuotationModalProps> = ({
   const [appStatus, setAppStatus] = useState<AppStatus>('New');
   const [internalNotes, setInternalNotes] = useState('');
 
-  // Initial follow-up
+  // Initial follow-up (default +7 days)
   const [scheduleFollowUp, setScheduleFollowUp] = useState(true);
   const [followUpDate, setFollowUpDate] = useState(() => {
     const d = new Date();
-    d.setDate(d.getDate() + 3);
+    d.setDate(d.getDate() + 7);
     return d.toISOString().split('T')[0];
-  });
-  const [followUpDateDisplay, setFollowUpDateDisplay] = useState(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + 3);
-    return formatDDMMYYYY(d.toISOString().split('T')[0]);
   });
   const [followUpTime, setFollowUpTime] = useState('10:30');
   const [followUpType, setFollowUpType] = useState<FollowUpType>('Call');
@@ -123,38 +118,18 @@ export const NewQuotationModal: React.FC<NewQuotationModalProps> = ({
   const [clientSearch, setClientSearch] = useState('');
   const [showClientDropdown, setShowClientDropdown] = useState(false);
 
-  // Helper to reliably parse typed DD-MM-YYYY into YYYY-MM-DD without swapping day and month
-  const parseDDMMYYYYToISO = (val: string): string | null => {
-    if (!val || !val.trim()) return null;
-    const trimmed = val.trim();
-    const dmyMatch = trimmed.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/);
-    if (dmyMatch) {
-      const day = dmyMatch[1].padStart(2, '0');
-      const month = dmyMatch[2].padStart(2, '0');
-      const year = dmyMatch[3];
-      const dNum = parseInt(day, 10);
-      const mNum = parseInt(month, 10);
-      if (dNum >= 1 && dNum <= 31 && mNum >= 1 && mNum <= 12) {
-        return `${year}-${month}-${day}`;
-      }
-    }
-    const ymdMatch = trimmed.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
-    if (ymdMatch) {
-      return `${ymdMatch[1]}-${ymdMatch[2].padStart(2, '0')}-${ymdMatch[3].padStart(2, '0')}`;
-    }
-    return null;
-  };
-
-  // Close on Escape key (Request #14)
+  // Close on Escape key (capture phase)
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [isOpen, onClose]);
 
   // Initialize from initialClientId if passed
@@ -292,8 +267,18 @@ export const NewQuotationModal: React.FC<NewQuotationModalProps> = ({
   const rawNum = parseFloat(quotationPrice.replace(/[^0-9.]/g, '')) || 0;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/80 backdrop-blur-xs overflow-y-auto animate-fadeIn">
-      <div className="relative w-full max-w-2xl rounded-2xl border border-slate-700/80 bg-slate-900 text-slate-100 shadow-2xl my-auto max-h-[92vh] flex flex-col">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/80 backdrop-blur-xs overflow-y-auto"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <div
+        className="relative w-full max-w-2xl rounded-2xl border border-slate-700/80 bg-slate-900 text-slate-100 shadow-2xl my-auto max-h-[92vh] flex flex-col"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5 bg-slate-950/60 rounded-t-2xl">
           <div className="flex items-center gap-2.5">
@@ -314,8 +299,13 @@ export const NewQuotationModal: React.FC<NewQuotationModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white transition"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onClose();
+            }}
+            className="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-white transition"
+            aria-label="Close"
           >
             <X className="h-5 w-5" />
           </button>
@@ -428,48 +418,14 @@ export const NewQuotationModal: React.FC<NewQuotationModalProps> = ({
 
               <div>
                 <label className="block text-xs font-medium text-slate-300 mb-1">
-                  Quotation Date (DD-MM-YYYY)
+                  Quotation Date (DD/MM/YYYY)
                 </label>
-                <div className="relative flex items-center">
-                  <input
-                    type="text"
-                    placeholder="DD-MM-YYYY"
-                    value={quotationDateDisplay}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setQuotationDateDisplay(val);
-                      const parsed = parseDDMMYYYYToISO(val);
-                      if (parsed) {
-                        setQuotationDate(parsed);
-                      }
-                    }}
-                    onBlur={() => {
-                      const parsed = parseDDMMYYYYToISO(quotationDateDisplay);
-                      if (parsed) {
-                        setQuotationDate(parsed);
-                        setQuotationDateDisplay(formatDDMMYYYY(parsed));
-                      } else {
-                        setQuotationDateDisplay(formatDDMMYYYY(quotationDate));
-                      }
-                    }}
-                    className="w-full rounded-xl border border-slate-700 bg-slate-900 pl-3 pr-10 py-2 text-sm text-white focus:border-cyan-500 focus:outline-hidden font-mono"
-                  />
-                  <div className="absolute right-2 flex items-center">
-                    <input
-                      type="date"
-                      value={quotationDate}
-                      onChange={(e) => {
-                        if (e.target.value) {
-                          setQuotationDate(e.target.value);
-                          setQuotationDateDisplay(formatDDMMYYYY(e.target.value));
-                        }
-                      }}
-                      className="opacity-0 absolute inset-0 w-full h-full cursor-pointer z-10"
-                      title="Pick date from calendar"
-                    />
-                    <Calendar className="h-4 w-4 text-slate-400 pointer-events-none" />
-                  </div>
-                </div>
+                <DateInputDDMMYYYY
+                  theme="dark"
+                  value={quotationDate}
+                  onChange={setQuotationDate}
+                  required
+                />
               </div>
 
               <div>
@@ -786,48 +742,14 @@ export const NewQuotationModal: React.FC<NewQuotationModalProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
                 <div>
                   <label className="block text-xs font-medium text-slate-400 mb-1">
-                    Follow-up Date (DD-MM-YYYY)
+                    Follow-up Date (DD/MM/YYYY)
                   </label>
-                  <div className="relative flex items-center">
-                    <input
-                      type="text"
-                      placeholder="DD-MM-YYYY"
-                      value={followUpDateDisplay}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setFollowUpDateDisplay(val);
-                        const parsed = parseDDMMYYYYToISO(val);
-                        if (parsed) {
-                          setFollowUpDate(parsed);
-                        }
-                      }}
-                      onBlur={() => {
-                        const parsed = parseDDMMYYYYToISO(followUpDateDisplay);
-                        if (parsed) {
-                          setFollowUpDate(parsed);
-                          setFollowUpDateDisplay(formatDDMMYYYY(parsed));
-                        } else {
-                          setFollowUpDateDisplay(formatDDMMYYYY(followUpDate));
-                        }
-                      }}
-                      className="w-full rounded-xl border border-slate-700 bg-slate-900 pl-3 pr-8 py-2 text-xs text-white focus:border-cyan-500 focus:outline-hidden font-mono"
-                    />
-                    <div className="absolute right-2 flex items-center">
-                      <input
-                        type="date"
-                        value={followUpDate}
-                        onChange={(e) => {
-                          if (e.target.value) {
-                            setFollowUpDate(e.target.value);
-                            setFollowUpDateDisplay(formatDDMMYYYY(e.target.value));
-                          }
-                        }}
-                        className="opacity-0 absolute inset-0 w-full h-full cursor-pointer z-10"
-                        title="Pick date from calendar"
-                      />
-                      <Calendar className="h-3.5 w-3.5 text-slate-400 pointer-events-none" />
-                    </div>
-                  </div>
+                  <DateInputDDMMYYYY
+                    theme="dark"
+                    value={followUpDate}
+                    onChange={setFollowUpDate}
+                    required
+                  />
                 </div>
 
                 <div>
@@ -890,8 +812,11 @@ export const NewQuotationModal: React.FC<NewQuotationModalProps> = ({
           <div className="flex items-center justify-between pt-3 border-t border-slate-800">
             <button
               type="button"
-              onClick={onClose}
-              disabled={isSubmitting}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onClose();
+              }}
               className="rounded-xl border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-slate-700 transition"
             >
               Cancel

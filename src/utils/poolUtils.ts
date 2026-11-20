@@ -1,108 +1,139 @@
-export interface ParsedPoolSize {
+/**
+ * Pool Dimensions & Size Intelligence Utility
+ * Parses freeform dimensions from Google Sheets (e.g. "30x15 ft", "10m x 5m", "39.37008x19.68504 ft")
+ * into clean rounded dimensions, surface area (sq.ft & sq.m), and size categories.
+ */
+
+export interface PoolSizeInfo {
   raw: string;
+  length: number | null;
+  width: number | null;
+  depth: number | null;
+  unit: 'ft' | 'm' | 'in' | 'unknown';
+  surfaceAreaSqFt: number | null;
+  surfaceAreaSqM: number | null;
+  estimatedVolumeLitres?: number | null;
+  category: 'Compact' | 'Medium' | 'Large' | null;
   formatted: string;
-  length?: number;
-  width?: number;
-  depth?: number;
-  unit: 'ft' | 'm' | 'unknown';
-  surfaceAreaSqFt?: number;
-  surfaceAreaSqM?: number;
-  estimatedVolumeLitres?: number;
-  category: 'Plunge' | 'Medium' | 'Large' | 'Commercial' | 'Custom';
 }
 
 /**
- * Parses and normalizes pool dimension strings like "20x10 ft", "29.52756x11.48294 ft", "6x3 m", "30 x 15 x 4.5 ft"
+ * Formats a parsed dimension number cleanly, rounding raw conversion floats
+ * like 39.37008 -> "39.4", 19.68504 -> "19.7", and near-integers like 19.99 -> "20".
  */
-export function parsePoolDimensions(raw?: string | null): ParsedPoolSize | null {
+function formatDimNumber(num: number): string {
+  const nearestInt = Math.round(num);
+  if (Math.abs(num - nearestInt) < 0.05) {
+    return String(nearestInt);
+  }
+  const rounded = Math.round(num * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+/**
+ * Parses a pool dimension string like "25x12", "30 ft x 15 ft x 5 ft", "39.37008x19.68504 ft"
+ */
+export function parsePoolDimensions(raw?: string | null): PoolSizeInfo | null {
   if (!raw || !raw.trim()) return null;
-  const str = raw.trim();
+  const trimmed = raw.trim();
 
   // Detect unit
-  const lower = str.toLowerCase();
-  const unit: 'ft' | 'm' | 'unknown' = lower.includes('m') && !lower.includes('ft') ? 'm' : 'ft';
+  let unit: 'ft' | 'm' | 'in' | 'unknown' = 'unknown';
+  if (/\b(meter|meters|mtr|mtrs|m)\b|m\b/i.test(trimmed) && !/\b(mm|cm)\b/i.test(trimmed)) {
+    unit = 'm';
+  } else if (/\b(ft|feet|foot)\b|'/i.test(trimmed)) {
+    unit = 'ft';
+  } else if (/\b(in|inch|inches)\b|"/i.test(trimmed)) {
+    unit = 'in';
+  }
 
-  // Extract numeric parts (e.g., 20x10 or 30 x 15 x 4.5)
-  // Clean off units and replace 'by' or '*' or 'X' with 'x'
-  const cleaned = lower
-    .replace(/(feet|foot|ft|meters|meter|mtrs|mtr|m)/g, '')
-    .replace(/['"”’]/g, '')
-    .replace(/(\s+by\s+|\s*\*\s*|\s*x\s*)/gi, 'x')
-    .trim();
+  // Extract numbers separated by x, X, *, ×, by
+  const match = trimmed.match(/(\d+(?:\.\d+)?)\s*(?:ft|feet|m|mtr|meter|'|")?\s*[xX×*]\s*(\d+(?:\.\d+)?)(?:\s*(?:ft|feet|m|mtr|meter|'|")?\s*[xX×*]\s*(\d+(?:\.\d+)?))?/i);
 
-  const parts = cleaned
-    .split('x')
-    .map((p) => parseFloat(p.trim()))
-    .filter((n) => !isNaN(n) && n > 0);
-
-  if (parts.length >= 2) {
-    const length = Math.max(parts[0], parts[1]);
-    const width = Math.min(parts[0], parts[1]);
-    const depth = parts[2] ? parts[2] : unit === 'm' ? 1.35 : 4.5; // default 4.5ft / 1.35m depth if not specified
-
-    // Round for clean display (e.g. 29.52756 -> 29.5)
-    const formatNum = (num: number) => (Number.isInteger(num) ? num.toString() : num.toFixed(1));
-
-    const formatted = parts.length >= 3
-      ? `${formatNum(parts[0])} × ${formatNum(parts[1])} × ${formatNum(parts[2])} ${unit}`
-      : `${formatNum(parts[0])} × ${formatNum(parts[1])} ${unit}`;
-
-    let surfaceAreaSqFt = 0;
-    let surfaceAreaSqM = 0;
-
-    if (unit === 'ft') {
-      surfaceAreaSqFt = Math.round(length * width);
-      surfaceAreaSqM = Math.round((surfaceAreaSqFt * 0.092903) * 10) / 10;
-    } else {
-      surfaceAreaSqM = Math.round((length * width) * 10) / 10;
-      surfaceAreaSqFt = Math.round(surfaceAreaSqM * 10.7639);
-    }
-
-    // Water volume estimate: length * width * depth in m³ * 1000 = Litres
-    const depthInM = unit === 'm' ? depth : depth * 0.3048;
-    const estimatedVolumeLitres = Math.round(surfaceAreaSqM * depthInM * 1000);
-
-    let category: 'Plunge' | 'Medium' | 'Large' | 'Commercial' | 'Custom' = 'Medium';
-    if (surfaceAreaSqFt < 180) {
-      category = 'Plunge';
-    } else if (surfaceAreaSqFt <= 450) {
-      category = 'Medium';
-    } else if (surfaceAreaSqFt <= 850) {
-      category = 'Large';
-    } else {
-      category = 'Commercial';
-    }
-
+  if (!match) {
     return {
-      raw,
-      formatted,
-      length,
-      width,
-      depth: parts[2],
+      raw: trimmed,
+      length: null,
+      width: null,
+      depth: null,
       unit,
-      surfaceAreaSqFt,
-      surfaceAreaSqM,
-      estimatedVolumeLitres,
-      category,
+      surfaceAreaSqFt: null,
+      surfaceAreaSqM: null,
+      category: null,
+      formatted: trimmed,
     };
   }
 
+  const length = parseFloat(match[1]);
+  const width = parseFloat(match[2]);
+  const depth = match[3] ? parseFloat(match[3]) : null;
+
+  if (isNaN(length) || isNaN(width) || length <= 0 || width <= 0) {
+    return null;
+  }
+
+  // If unit was unknown, default to feet (standard Indian residential pool quoting)
+  const effectiveUnit = unit === 'unknown' ? 'ft' : unit;
+
+  let surfaceAreaSqFt = 0;
+  let surfaceAreaSqM = 0;
+
+  if (effectiveUnit === 'm') {
+    surfaceAreaSqM = length * width;
+    surfaceAreaSqFt = surfaceAreaSqM * 10.7639;
+  } else if (effectiveUnit === 'in') {
+    surfaceAreaSqFt = (length * width) / 144;
+    surfaceAreaSqM = surfaceAreaSqFt / 10.7639;
+  } else {
+    surfaceAreaSqFt = length * width;
+    surfaceAreaSqM = surfaceAreaSqFt / 10.7639;
+  }
+
+  surfaceAreaSqFt = Math.round(surfaceAreaSqFt);
+  surfaceAreaSqM = Math.round(surfaceAreaSqM * 10) / 10;
+
+  let category: 'Compact' | 'Medium' | 'Large' = 'Medium';
+  if (surfaceAreaSqFt < 200) {
+    category = 'Compact';
+  } else if (surfaceAreaSqFt > 450) {
+    category = 'Large';
+  }
+
+  const unitLabel = effectiveUnit === 'm' ? 'm' : effectiveUnit === 'in' ? 'in' : 'ft';
+  const depthStr = depth ? ` × ${formatDimNumber(depth)}` : '';
+  const formatted = `${formatDimNumber(length)} × ${formatDimNumber(width)}${depthStr} ${unitLabel}`;
+
+  let estimatedVolumeLitres: number | null = null;
+  if (depth && depth > 0) {
+    if (effectiveUnit === 'm') {
+      estimatedVolumeLitres = Math.round(length * width * depth * 1000);
+    } else if (effectiveUnit === 'in') {
+      estimatedVolumeLitres = Math.round(((length * width * depth) / 1728) * 28.3168);
+    } else {
+      estimatedVolumeLitres = Math.round(length * width * depth * 28.3168);
+    }
+  }
+
   return {
-    raw,
-    formatted: raw,
-    unit: 'unknown',
-    category: 'Custom',
+    raw: trimmed,
+    length,
+    width,
+    depth,
+    unit: effectiveUnit,
+    surfaceAreaSqFt,
+    surfaceAreaSqM,
+    estimatedVolumeLitres,
+    category,
+    formatted,
   };
 }
 
 /**
- * Returns a short display string for pool size, e.g. "20 × 10 ft (200 sq.ft)"
+ * Convenience helper to format pool dimensions cleanly everywhere in the UI
+ * (never renders raw floats like 39.37008x19.68504 ft).
  */
-export function formatPoolSizeBadge(raw?: string | null): string {
+export function formatPoolSize(raw?: string | null): string {
+  if (!raw || !raw.trim()) return '';
   const parsed = parsePoolDimensions(raw);
-  if (!parsed) return 'Size not specified';
-  if (parsed.surfaceAreaSqFt) {
-    return `${parsed.formatted} · ${parsed.surfaceAreaSqFt} sq.ft`;
-  }
-  return parsed.formatted;
+  return parsed?.formatted || raw.trim();
 }

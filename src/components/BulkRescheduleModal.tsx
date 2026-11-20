@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Calendar, Clock, X } from 'lucide-react';
-import { formatDDMMYYYY } from '../utils/dateUtils';
+import { DateInputDDMMYYYY } from './DateInputDDMMYYYY';
 
 interface BulkRescheduleModalProps {
   isOpen: boolean;
@@ -25,11 +25,13 @@ export const BulkRescheduleModal: React.FC<BulkRescheduleModalProps> = ({
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [isOpen, onClose]);
 
   if (!isOpen) return null;
@@ -53,8 +55,18 @@ export const BulkRescheduleModal: React.FC<BulkRescheduleModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 animate-in fade-in duration-150">
-      <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl border border-slate-200">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 animate-in fade-in duration-150"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <div
+        className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl border border-slate-200"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="flex items-center justify-between pb-3 border-b border-slate-100">
           <div className="flex items-center gap-2">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-cyan-50 text-cyan-600 border border-cyan-100">
@@ -66,8 +78,14 @@ export const BulkRescheduleModal: React.FC<BulkRescheduleModalProps> = ({
             </div>
           </div>
           <button
-            onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 transition"
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onClose();
+            }}
+            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 transition"
+            aria-label="Close"
           >
             <X className="w-5 h-5" />
           </button>
@@ -82,20 +100,13 @@ export const BulkRescheduleModal: React.FC<BulkRescheduleModalProps> = ({
 
           <div>
             <label className="block text-xs font-semibold text-slate-700 mb-1">
-              New Follow-Up Date *
+              New Follow-Up Date (DD/MM/YYYY) *
             </label>
-            <input
-              type="date"
+            <DateInputDDMMYYYY
               value={scheduledDate}
-              onChange={(e) => setScheduledDate(e.target.value)}
-              className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm text-slate-800 focus:border-cyan-500 focus:outline-none focus:ring-2 focus:ring-cyan-500/20"
+              onChange={setScheduledDate}
               required
             />
-            {scheduledDate && (
-              <span className="text-[11px] text-cyan-700 font-mono mt-1 block">
-                Target Date: {formatDDMMYYYY(scheduledDate)}
-              </span>
-            )}
           </div>
 
           <div>
@@ -114,9 +125,12 @@ export const BulkRescheduleModal: React.FC<BulkRescheduleModalProps> = ({
           <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
             <button
               type="button"
-              onClick={onClose}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onClose();
+              }}
               className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 transition"
-              disabled={isSubmitting}
             >
               Cancel
             </button>

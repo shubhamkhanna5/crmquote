@@ -19,8 +19,10 @@ import {
 import { Quotation, FollowUp, FollowUpOutcome, FollowUpType, Temperature, AppStatus } from '../types';
 import { formatIndianCurrency } from '../../server/normalizer';
 import { isGoogleCalendarConnected } from '../services/googleCalendar';
-import { getQuickScheduleDate, generateWhatsAppUrl } from '../utils/quotationActions';
+import { getQuickScheduleDate, generateWhatsAppUrl, isCallablePhone } from '../utils/quotationActions';
 import { formatDDMMYYYY } from '../utils/dateUtils';
+import { formatPoolSize } from '../utils/poolUtils';
+import { DateInputDDMMYYYY } from './DateInputDDMMYYYY';
 import { useToast } from './Toast';
 
 export interface FollowUpDoneModalProps {
@@ -246,32 +248,62 @@ export const FollowUpDoneModal: React.FC<FollowUpDoneModalProps> = ({
   );
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Close on Escape key (Request #14)
+  // Close on Escape key (capture phase so focused inputs/dropdowns cannot swallow it)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [onClose]);
 
   if (!followup) return null;
 
+  const deriveStageForOutcome = (outcome: FollowUpOutcome, current?: AppStatus): AppStatus | undefined => {
+    if (outcome === 'Not interested') return 'Lost';
+    if (current === 'Won' || current === 'Lost' || current === 'Cancelled') return undefined;
+    if (
+      outcome === 'Interested' ||
+      outcome === 'Meeting fixed' ||
+      outcome === 'Asked for revision' ||
+      outcome === 'Asked for better price' ||
+      outcome === 'Sent quotation/specs'
+    ) {
+      return 'In Discussion';
+    }
+    if (outcome === 'Waiting for decision') {
+      return 'Waiting for Client';
+    }
+    if (!current || current === 'New') {
+      return 'Active';
+    }
+    return undefined;
+  };
+
   // Resolve lead contact & specs
   const clientName = quoteData?.client_name || 'Client';
   const rawPhone = quoteData?.contact_number || '';
+  const hasValidPhone = isCallablePhone(rawPhone);
   const cleanPhone = rawPhone.replace(/\D/g, '');
-  const waPhone = cleanPhone.startsWith('91')
-    ? cleanPhone
-    : cleanPhone.length === 10
-    ? `91${cleanPhone}`
-    : cleanPhone;
+  const waUrl = hasValidPhone
+    ? generateWhatsAppUrl(
+        rawPhone,
+        clientName,
+        quoteData?.pool_type,
+        quoteData?.quotation_price,
+        quoteData?.sender_name,
+        activeUser
+      )
+    : '';
 
   const poolType = quoteData?.pool_type || 'Swimming Pool';
-  const poolDims = quoteData?.pool_dimensions || '';
+  const poolDims = formatPoolSize(quoteData?.pool_dimensions);
   const price = quoteData?.quotation_price;
+  const derivedStage = deriveStageForOutcome(selectedOutcome, quoteData?.app_status);
 
   // Handle outcome selection: automatically update temperature & status accordingly,
   // and keep 1 week selected unless explicitly chosen by the user
@@ -323,7 +355,7 @@ export const FollowUpDoneModal: React.FC<FollowUpDoneModalProps> = ({
     setIsSubmitting(true);
     try {
       const finalTemp = selectedOutcome === 'Not interested' ? 'cold' : temperature;
-      const finalStatus = selectedOutcome === 'Not interested' ? 'Lost' : undefined;
+      const finalStatus = deriveStageForOutcome(selectedOutcome, quoteData?.app_status);
 
       await onSave({
         outcome: selectedOutcome,
@@ -349,8 +381,18 @@ export const FollowUpDoneModal: React.FC<FollowUpDoneModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/60 p-0 sm:p-4 backdrop-blur-xs overflow-y-auto">
-      <div className="relative w-full max-w-lg rounded-t-3xl sm:rounded-2xl border border-slate-200 bg-white shadow-2xl text-slate-800 my-0 sm:my-6 max-h-[94vh] sm:max-h-[90vh] flex flex-col overflow-hidden animate-in slide-in-from-bottom-6 sm:slide-in-from-bottom-0 sm:fade-in duration-200">
+    <div
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/60 p-0 sm:p-4 backdrop-blur-xs overflow-y-auto"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <div
+        className="relative w-full max-w-lg rounded-t-3xl sm:rounded-2xl border border-slate-200 bg-white shadow-2xl text-slate-800 my-0 sm:my-6 max-h-[94vh] sm:max-h-[90vh] flex flex-col overflow-hidden animate-in slide-in-from-bottom-6 sm:slide-in-from-bottom-0 sm:fade-in duration-200"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Mobile drag handle indicator */}
         <div className="sm:hidden mx-auto mt-2.5 h-1.5 w-12 rounded-full bg-slate-300 shrink-0" />
 
@@ -369,14 +411,18 @@ export const FollowUpDoneModal: React.FC<FollowUpDoneModalProps> = ({
                   Scheduled: <span className="font-semibold text-slate-700">{formatDDMMYYYY(followup.scheduled_date)}</span> · {followup.type}
                 </p>
                 <span className="text-[10px] sm:text-[11px] text-teal-800 bg-teal-50 border border-teal-200/80 px-2 py-0.5 rounded-md font-medium w-fit">
-                  💡 Done logs this follow-up touchpoint (does not mean deal was won)
+                  💡 Done logs this touchpoint{derivedStage && derivedStage !== quoteData?.app_status ? ` · Stage → ${derivedStage}` : ''}
                 </span>
               </div>
             </div>
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onClose();
+            }}
             className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-400 hover:bg-slate-200 hover:text-slate-700 transition active:scale-95"
             aria-label="Close"
           >
@@ -410,34 +456,33 @@ export const FollowUpDoneModal: React.FC<FollowUpDoneModalProps> = ({
 
             {/* Quick 1-tap Call & WhatsApp right in header */}
             <div className="flex items-center gap-1.5 shrink-0">
-              {rawPhone && (
-                <a
-                  href={`tel:${cleanPhone}`}
-                  className="min-h-[42px] px-3 flex items-center justify-center gap-1 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold active:scale-95 transition"
-                  title={`Call ${clientName}`}
-                >
-                  <Phone className="w-3.5 h-3.5 text-emerald-600" />
-                  <span className="hidden xs:inline">Call</span>
-                </a>
-              )}
-              {waPhone && (
-                <a
-                  href={generateWhatsAppUrl(
-                    rawPhone || waPhone,
-                    clientName,
-                    poolType,
-                    price,
-                    quoteData?.sender_name,
-                    activeUser
+              {hasValidPhone ? (
+                <>
+                  <a
+                    href={`tel:${cleanPhone}`}
+                    className="min-h-[42px] px-3 flex items-center justify-center gap-1 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold active:scale-95 transition"
+                    title={`Call ${clientName}`}
+                  >
+                    <Phone className="w-3.5 h-3.5 text-emerald-600" />
+                    <span className="hidden xs:inline">Call</span>
+                  </a>
+                  {waUrl && (
+                    <a
+                      href={waUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="min-h-[42px] px-3 flex items-center justify-center gap-1 rounded-xl bg-emerald-600 text-white text-xs font-bold active:scale-95 transition shadow-2xs"
+                      title="WhatsApp"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      <span className="hidden xs:inline">Chat</span>
+                    </a>
                   )}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="min-h-[42px] px-3 flex items-center justify-center gap-1 rounded-xl bg-emerald-600 text-white text-xs font-bold active:scale-95 transition shadow-2xs"
-                  title="WhatsApp"
-                >
-                  <MessageCircle className="w-3.5 h-3.5" />
-                  <span className="hidden xs:inline">Chat</span>
-                </a>
+                </>
+              ) : (
+                <span className="rounded-lg bg-slate-100 border border-slate-200 px-2 py-1 text-[10px] font-semibold text-slate-500">
+                  No valid phone
+                </span>
               )}
             </div>
           </div>
@@ -643,19 +688,13 @@ export const FollowUpDoneModal: React.FC<FollowUpDoneModalProps> = ({
               <div className="pt-1 grid grid-cols-1 sm:grid-cols-2 gap-2 animate-in fade-in">
                 <div>
                   <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    Follow-Up Date
+                    Follow-Up Date (DD/MM/YYYY)
                   </label>
-                  <input
-                    type="date"
+                  <DateInputDDMMYYYY
                     value={customDate}
-                    onChange={(e) => setCustomDate(e.target.value)}
-                    className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 shadow-2xs focus:border-teal-500 focus:outline-none"
+                    onChange={setCustomDate}
+                    required
                   />
-                  {customDate && (
-                    <span className="text-[10px] text-teal-700 font-mono mt-0.5 block">
-                      Target: {formatDDMMYYYY(customDate)}
-                    </span>
-                  )}
                 </div>
                 <div>
                   <label className="block text-[11px] font-bold text-slate-700 mb-1">
@@ -665,7 +704,7 @@ export const FollowUpDoneModal: React.FC<FollowUpDoneModalProps> = ({
                     type="time"
                     value={customTime}
                     onChange={(e) => setCustomTime(e.target.value)}
-                    className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 shadow-2xs focus:border-teal-500 focus:outline-none"
+                    className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800 shadow-2xs focus:border-teal-500 focus:outline-none"
                   />
                 </div>
               </div>
@@ -708,8 +747,11 @@ export const FollowUpDoneModal: React.FC<FollowUpDoneModalProps> = ({
         <div className="sticky bottom-0 bg-white/95 backdrop-blur-md border-t border-slate-200 p-3 sm:p-4 flex items-center gap-2.5 z-20 shadow-lg">
           <button
             type="button"
-            onClick={onClose}
-            disabled={isSubmitting}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onClose();
+            }}
             className="min-h-[46px] px-4 rounded-xl border border-slate-200 bg-white text-xs sm:text-sm font-semibold text-slate-700 hover:bg-slate-50 active:scale-95 transition"
           >
             Cancel
@@ -729,11 +771,9 @@ export const FollowUpDoneModal: React.FC<FollowUpDoneModalProps> = ({
                 : `Complete & Next: ${
                     nextActionType === 'tomorrow'
                       ? 'Tomorrow'
-                      : nextActionType === '3_days'
-                      ? 'In 3 Days'
                       : nextActionType === '7_days'
                       ? 'In 1 Week'
-                      : 'Scheduled'
+                      : formatDDMMYYYY(customDate)
                   }`}
             </span>
           </button>

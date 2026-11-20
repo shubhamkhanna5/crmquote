@@ -30,7 +30,7 @@ import {
 import { getActualNote } from '../utils/notesUtils';
 import { api } from '../services/api';
 import { formatIndianCurrency } from '../../server/normalizer';
-import { parsePoolDimensions } from '../utils/poolUtils';
+import { parsePoolDimensions, formatPoolSize } from '../utils/poolUtils';
 import { useToast } from './Toast';
 import { RecordActionModal } from './RecordActionModal';
 import {
@@ -40,6 +40,7 @@ import {
 import {
   generateWhatsAppUrl,
   getQuickScheduleDate,
+  isCallablePhone,
   STAGE_OPTIONS,
   TEMPERATURE_OPTIONS,
 } from '../utils/quotationActions';
@@ -81,6 +82,7 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
   const [internalNotes, setInternalNotes] = useState('');
   const [location, setLocation] = useState('');
   const [isSaving, setIsSaving] = useState(false);
+  const [isQuickScheduling, setIsQuickScheduling] = useState(false);
   const [hasChanges, setHasChanges] = useState(false);
   const [recordActionModalOpen, setRecordActionModalOpen] = useState(false);
   const [showMoreDetails, setShowMoreDetails] = useState(false);
@@ -123,10 +125,12 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
     loadDetails();
   }, [loadDetails]);
 
-  // Close on Escape key
+  // Close on Escape key (capture phase)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         if (recordActionModalOpen) {
           setRecordActionModalOpen(false);
         } else {
@@ -134,13 +138,12 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
         }
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [onClose, recordActionModalOpen]);
 
-  if (!quotationId) return null;
-
   const handleSaveAppFields = async () => {
+    if (!quotationId) return;
     setIsSaving(true);
     try {
       await api.updateQuotationAppFields(quotationId, {
@@ -191,7 +194,6 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
     }
   };
 
-  const [isQuickScheduling, setIsQuickScheduling] = useState(false);
   const handleQuickSchedule = async (daysAhead: number) => {
     if (!data?.quotation) return;
     const q = data.quotation;
@@ -209,16 +211,16 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
         const syncRes = await syncFollowUpToGoogleCalendar(newFup, q);
         if (syncRes.success) {
           showToast(
-            `Follow-up scheduled for ${scheduledDate} & synced to Google Calendar!`,
+            `Follow-up scheduled for ${formatDDMMYYYY(scheduledDate)} & synced to Google Calendar!`,
             'success',
             5000,
             syncRes.link ? { link: { label: 'View in Calendar ↗', url: syncRes.link } } : undefined
           );
         } else {
-          showToast(`Follow-up scheduled for ${scheduledDate}`, 'success');
+          showToast(`Follow-up scheduled for ${formatDDMMYYYY(scheduledDate)}`, 'success');
         }
       } else {
-        showToast(`Follow-up scheduled for ${scheduledDate}`, 'success');
+        showToast(`Follow-up scheduled for ${formatDDMMYYYY(scheduledDate)}`, 'success');
       }
       onQuotationUpdated();
       const updated = await api.getQuotationById(q.id);
@@ -275,8 +277,8 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
       `SUMMARY:Quotation Follow-Up: ${q.client_name}`,
       `DESCRIPTION:Client: ${q.client_name}\\nQuotation: ${formatIndianCurrency(
         q.quotation_price
-      )}\\nPool: ${q.pool_type} (${q.pool_dimensions})\\nContact: ${
-        q.contact_number
+      )}\\nPool: ${q.pool_type} (${formatPoolSize(q.pool_dimensions) || '—'})\\nContact: ${
+        q.contact_number || 'Missing'
       }\\nNotes: ${q.internal_notes || 'None'}`,
       'STATUS:CONFIRMED',
       'END:VEVENT',
@@ -300,9 +302,74 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
     data?.quotation?.next_followup ||
     null;
 
+  // Build unified chronological history combining recorded activities + completed follow-ups
+  // so logged conversations NEVER appear empty even if legacy records only have completed follow-up rows.
+  const combinedHistory = React.useMemo(() => {
+    if (!data) return [];
+    const items: { id: string; description: string; created_at: string; badge?: string }[] = [];
+    const seenFingerprints = new Set<string>();
+
+    for (const act of data.activities || []) {
+      const fp = `${(act.description || '').toLowerCase().slice(0, 48)}|${(act.created_at || '').slice(0, 16)}`;
+      seenFingerprints.add(fp);
+      items.push({
+        id: act.id,
+        description: act.description,
+        created_at: act.created_at,
+        badge: act.activity_type === 'followup_completed' ? 'Follow-Up' : undefined,
+      });
+    }
+
+    for (const f of data.followups || []) {
+      if (f.status !== 'Completed') continue;
+      const ts = f.completed_at || f.updated_at || f.created_at;
+      const desc = `Completed ${f.type} follow-up — Outcome: ${f.outcome || 'Done'}${f.notes ? `. Notes: ${f.notes}` : ''}`;
+      const fp = `${desc.toLowerCase().slice(0, 48)}|${(ts || '').slice(0, 16)}`;
+      const alreadyLogged = Array.from(seenFingerprints).some(
+        (existing) => existing.includes((f.outcome || '').toLowerCase()) && existing.endsWith((ts || '').slice(0, 16))
+      );
+      if (!seenFingerprints.has(fp) && !alreadyLogged) {
+        items.push({
+          id: `fup-hist-${f.id}`,
+          description: desc,
+          created_at: ts,
+          badge: f.type,
+        });
+      }
+    }
+
+    return items.sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
+  }, [data]);
+
+  const hasValidPhone = isCallablePhone(q?.contact_number);
+  const waUrl =
+    q && hasValidPhone
+      ? generateWhatsAppUrl(
+          q.contact_number,
+          q.client_name,
+          q.pool_type,
+          q.quotation_price,
+          q.sender_name,
+          activeUser
+        )
+      : '';
+  const lastSeenIso = q?.source_last_seen_at || q?.source_updated_at || q?.updated_at || q?.created_at;
+
+  if (!quotationId) return null;
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-3 sm:p-4 backdrop-blur-xs overflow-y-auto">
-      <div className="relative w-full max-w-2xl rounded-2xl border border-slate-200 bg-white shadow-2xl text-slate-800 my-6 max-h-[92vh] flex flex-col">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-3 sm:p-4 backdrop-blur-xs overflow-y-auto"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <div
+        className="relative w-full max-w-2xl rounded-2xl border border-slate-200 bg-white shadow-2xl text-slate-800 my-6 max-h-[92vh] flex flex-col"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-100 p-4 sm:p-5 shrink-0">
           <div>
@@ -332,8 +399,14 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
           </div>
 
           <button
-            onClick={onClose}
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onClose();
+            }}
             className="rounded-lg p-2 text-slate-400 hover:bg-slate-100 hover:text-slate-600 transition"
+            aria-label="Close"
           >
             <X className="w-5 h-5" />
           </button>
@@ -372,7 +445,7 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
                     {q.pool_dimensions ? (
                       <div className="flex flex-col gap-0.5">
                         <span className="font-semibold text-slate-900">
-                          📏 {parsePoolDimensions(q.pool_dimensions)?.formatted || q.pool_dimensions}
+                          📏 {formatPoolSize(q.pool_dimensions)}
                         </span>
                         {parsePoolDimensions(q.pool_dimensions)?.surfaceAreaSqFt ? (
                           <span className="inline-flex items-center gap-1 text-[11px] font-medium text-teal-900 bg-teal-50 px-1.5 py-0.5 rounded w-fit border border-teal-200">
@@ -393,14 +466,14 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
                   </p>
                 </div>
                 <div>
-                  <span className="text-slate-500 font-medium">Phone (Raw)</span>
+                  <span className="text-slate-500 font-medium">Phone</span>
                   <p className="font-mono text-slate-700 mt-0.5">
-                    {q.contact_number_raw || q.contact_number}
+                    {hasValidPhone ? q.contact_number : (q.contact_number_raw ? `${q.contact_number_raw} (invalid)` : 'Missing')}
                   </p>
                 </div>
                 <div>
-                  <span className="text-slate-500 font-medium">Sheet Status</span>
-                  <p className="font-mono font-semibold text-slate-700 mt-0.5">{q.source_status}</p>
+                  <span className="text-slate-500 font-medium">Pipeline Stage</span>
+                  <p className="font-semibold text-teal-800 mt-0.5">{q.app_status}</p>
                 </div>
               </div>
             </div>
@@ -461,31 +534,38 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
 
             {/* Primary Action Row: Call, WhatsApp, Done */}
             <div className="grid grid-cols-3 gap-2">
-              <a
-                href={`tel:${q.contact_number.replace(/\s+/g, '')}`}
-                className="flex items-center justify-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 py-2.5 px-3 text-xs font-bold text-emerald-700 hover:bg-emerald-100 transition active:scale-95 shadow-xs"
-              >
-                <Phone className="w-4 h-4 text-emerald-600" />
-                <span>Call</span>
-              </a>
+              {hasValidPhone ? (
+                <a
+                  href={`tel:${q.contact_number.replace(/\s+/g, '')}`}
+                  className="flex items-center justify-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 py-2.5 px-3 text-xs font-bold text-emerald-700 hover:bg-emerald-100 transition active:scale-95 shadow-xs"
+                >
+                  <Phone className="w-4 h-4 text-emerald-600" />
+                  <span>Call</span>
+                </a>
+              ) : (
+                <div className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 py-2.5 px-3 text-xs font-semibold text-slate-400">
+                  <Phone className="w-4 h-4" />
+                  <span>No Phone</span>
+                </div>
+              )}
 
-              <a
-                href={generateWhatsAppUrl(
-                  q.contact_number,
-                  q.client_name,
-                  q.pool_type,
-                  q.quotation_price,
-                  q.sender_name,
-                  activeUser
-                )}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="flex items-center justify-center gap-1.5 rounded-xl bg-[#25D366] py-2.5 px-3 text-xs font-bold text-white hover:bg-[#20BD5A] transition active:scale-95 shadow-xs"
-                title="Send pre-filled WhatsApp quotation template"
-              >
-                <MessageCircle className="w-4 h-4 text-white" />
-                <span>WhatsApp</span>
-              </a>
+              {hasValidPhone && waUrl ? (
+                <a
+                  href={waUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex items-center justify-center gap-1.5 rounded-xl bg-[#25D366] py-2.5 px-3 text-xs font-bold text-white hover:bg-[#20BD5A] transition active:scale-95 shadow-xs"
+                  title="Send pre-filled WhatsApp quotation template"
+                >
+                  <MessageCircle className="w-4 h-4 text-white" />
+                  <span>WhatsApp</span>
+                </a>
+              ) : (
+                <div className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 py-2.5 px-3 text-xs font-semibold text-slate-400">
+                  <MessageCircle className="w-4 h-4" />
+                  <span>No WA</span>
+                </div>
+              )}
 
               <button
                 type="button"
@@ -505,7 +585,47 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
               </button>
             </div>
 
-            {/* More Actions, Stage Controls & History Toggle */}
+            {/* Always-Visible Activity & Follow-Up History */}
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3 shadow-2xs">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
+                  <ActivityIcon className="w-3.5 h-3.5 text-cyan-600" />
+                  Activity & Conversation History ({combinedHistory.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setRecordActionModalOpen(true)}
+                  className="text-[11px] font-bold text-teal-700 hover:text-teal-900 bg-teal-50 border border-teal-200 px-2 py-0.5 rounded-lg transition"
+                >
+                  + Log Note
+                </button>
+              </div>
+
+              {combinedHistory.length === 0 ? (
+                <p className="text-xs text-slate-400 italic">
+                  No follow-up conversations logged yet. Click Done or + Log Note to record one.
+                </p>
+              ) : (
+                <div className="space-y-2.5 border-l-2 border-cyan-200 ml-2 pl-3 max-h-56 overflow-y-auto pr-1">
+                  {combinedHistory.map((act) => (
+                    <div key={act.id} className="relative text-xs">
+                      <span className="absolute -left-[19px] top-1 h-2 w-2 rounded-full bg-cyan-600" />
+                      <p className="text-slate-800 font-medium leading-snug">{act.description}</p>
+                      <p className="text-[10px] text-slate-500 font-mono mt-0.5">
+                        {formatDateTimeDDMMYYYY(
+                          act.created_at,
+                          act.created_at
+                            ? new Date(act.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                            : ''
+                        )}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* More Actions & CRM Fields Toggle */}
             <div className="pt-1">
               <button
                 type="button"
@@ -515,18 +635,18 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
                 {showMoreDetails ? (
                   <>
                     <ChevronUp className="w-4 h-4 text-slate-500" />
-                    <span>Hide Advanced Actions & History</span>
+                    <span>Hide Stage Controls & CRM Fields</span>
                   </>
                 ) : (
                   <>
                     <ChevronDown className="w-4 h-4 text-slate-500" />
-                    <span>More Actions, Stage Controls & History</span>
+                    <span>Stage Controls, Notes & Scheduling Tools</span>
                   </>
                 )}
               </button>
             </div>
 
-            {/* Collapsible Advanced Controls & Timeline */}
+            {/* Collapsible Advanced Controls */}
             {showMoreDetails && (
               <div className="space-y-4 pt-1 border-t border-slate-200/80">
                 {/* Quick Stage & Temperature Action Bar */}
@@ -635,13 +755,6 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
                       className="rounded-lg bg-white border border-amber-300 hover:bg-amber-50 px-2.5 py-1 text-xs font-bold text-amber-900 shadow-2xs transition active:scale-95 disabled:opacity-50"
                     >
                       Tomorrow
-                    </button>
-                    <button
-                      disabled={isQuickScheduling}
-                      onClick={() => handleQuickSchedule(3)}
-                      className="rounded-lg bg-white border border-teal-300 hover:bg-teal-50 px-2.5 py-1 text-xs font-bold text-teal-900 shadow-2xs transition active:scale-95 disabled:opacity-50"
-                    >
-                      In 3 Days
                     </button>
                     <button
                       disabled={isQuickScheduling}
@@ -788,6 +901,7 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
               {hasChanges && (
                 <div className="flex justify-end">
                   <button
+                    type="button"
                     onClick={handleSaveAppFields}
                     disabled={isSaving}
                     className="flex items-center gap-1.5 rounded-xl bg-cyan-600 px-4 py-2 text-xs font-semibold text-white hover:bg-cyan-700 transition active:scale-95 disabled:opacity-50 shadow-xs"
@@ -795,30 +909,6 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
                     <Save className="w-3.5 h-3.5" />
                     <span>{isSaving ? 'Saving...' : 'Save App Fields'}</span>
                   </button>
-                </div>
-              )}
-            </div>
-
-            {/* Chronological Activity Timeline (PRD Section 57 & 58) */}
-            <div className="space-y-3">
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-                <ActivityIcon className="w-3.5 h-3.5 text-cyan-600" />
-                Activity Timeline ({data.activities.length})
-              </span>
-
-              {data.activities.length === 0 ? (
-                <p className="text-xs text-slate-400 italic">No activity recorded yet.</p>
-              ) : (
-                <div className="space-y-2.5 border-l-2 border-slate-200 ml-2 pl-3">
-                  {data.activities.map((act) => (
-                    <div key={act.id} className="relative text-xs">
-                      <span className="absolute -left-[19px] top-1 h-2 w-2 rounded-full bg-cyan-600" />
-                      <p className="text-slate-800 font-medium">{act.description}</p>
-                      <p className="text-[10px] text-slate-500 font-mono mt-0.5">
-                        {formatDateTimeDDMMYYYY(act.created_at, new Date(act.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}
-                      </p>
-                    </div>
-                  ))}
                 </div>
               )}
             </div>
@@ -831,12 +921,17 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
         <div className="flex items-center justify-between border-t border-slate-100 p-4 sm:p-5 shrink-0 bg-slate-50/50">
           <div className="text-xs text-slate-500">
             Last seen in Sheet:{' '}
-            {q?.source_last_seen_at
-              ? formatDDMMYYYY(q.source_last_seen_at)
-              : '—'}
+            <span className="font-semibold text-slate-700">
+              {lastSeenIso ? formatDDMMYYYY(lastSeenIso) : '—'}
+            </span>
           </div>
           <button
-            onClick={onClose}
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onClose();
+            }}
             className="rounded-xl border border-slate-200 bg-white px-5 py-2 text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 shadow-xs"
           >
             Close

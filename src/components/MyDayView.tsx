@@ -101,10 +101,11 @@ export const MyDayView: React.FC<MyDayViewProps> = ({
   const [amountFilter, setAmountFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState<SortOption>('auto_priority');
 
-  // Bulk selection state
+  // Bulk selection & Legacy backlog panel state
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkRescheduleOpen, setBulkRescheduleOpen] = useState(false);
   const [isBulkProcessing, setIsBulkProcessing] = useState(false);
+  const [showLegacyBacklog, setShowLegacyBacklog] = useState(false);
 
   // Filter out trial records
   const followups = useMemo(
@@ -307,6 +308,39 @@ export const MyDayView: React.FC<MyDayViewProps> = ({
     return list;
   }, [baseItems, searchQuery, tempFilter, ownerFilter, amountFilter, sortBy]);
 
+  // Separate real daily focus from bulk-imported legacy overdue noise (>14d overdue & non-hot, or batch-scheduled)
+  // Fixes Problem #5 ("My Day is noise: 72 quotes share one bulk default date")
+  const legacyCutoffStr = useMemo(() => {
+    const d = new Date();
+    d.setDate(d.getDate() - 14);
+    return d.toISOString().split('T')[0];
+  }, []);
+
+  const isLegacyBulkOverdue = React.useCallback(
+    (f: FollowUp) => {
+      if (f.status !== 'Overdue') return false;
+      if (f.quotation?.temperature === 'hot' || f.quotation?.priority === 'high') return false;
+      const isBatchNote = (f.notes || '').toLowerCase().includes('batch scheduled');
+      return isBatchNote || f.scheduled_date < legacyCutoffStr;
+    },
+    [legacyCutoffStr]
+  );
+
+  const priorityFollowups = useMemo(() => {
+    if (kpiFilter !== 'all') return filteredFollowups;
+    return filteredFollowups.filter((f) => !isLegacyBulkOverdue(f));
+  }, [filteredFollowups, kpiFilter, isLegacyBulkOverdue]);
+
+  const legacyBacklogFollowups = useMemo(() => {
+    if (kpiFilter !== 'all') return [];
+    return filteredFollowups.filter((f) => isLegacyBulkOverdue(f));
+  }, [filteredFollowups, kpiFilter, isLegacyBulkOverdue]);
+
+  const legacyBacklogValue = useMemo(
+    () => legacyBacklogFollowups.reduce((sum, f) => sum + (f.quotation?.quotation_price || 0), 0),
+    [legacyBacklogFollowups]
+  );
+
   // Filtered No Next Action quotes
   const filteredNoNextAction = useMemo(() => {
     if (kpiFilter !== 'all' && kpiFilter !== 'no_next_action') return [];
@@ -449,7 +483,7 @@ export const MyDayView: React.FC<MyDayViewProps> = ({
           'success'
         );
       } else {
-        showToast(`Rescheduled ${res.updatedCount} follow-ups to ${date}`, 'success');
+        showToast(`Rescheduled ${res.updatedCount} follow-ups to ${formatDDMMYYYY(date)}`, 'success');
       }
       setSelectedIds(new Set());
       if (onBulkActionSuccess) onBulkActionSuccess();
@@ -540,7 +574,7 @@ export const MyDayView: React.FC<MyDayViewProps> = ({
         const syncRes = await syncFollowUpToGoogleCalendar(newFollowup, quote);
         if (syncRes.success) {
           showToast(
-            `Follow-up scheduled with ${quote.client_name} for ${scheduledDate} & added to Google Calendar!`,
+            `Follow-up scheduled with ${quote.client_name} for ${formatDDMMYYYY(scheduledDate)} & added to Google Calendar!`,
             'success',
             5000,
             syncRes.link ? { link: { label: 'View in Calendar ↗', url: syncRes.link } } : undefined
@@ -550,7 +584,7 @@ export const MyDayView: React.FC<MyDayViewProps> = ({
         }
       }
 
-      showToast(`Follow-up scheduled with ${quote.client_name} for ${scheduledDate}`, 'success');
+      showToast(`Follow-up scheduled with ${quote.client_name} for ${formatDDMMYYYY(scheduledDate)}`, 'success');
       onRefresh();
     } catch (err: any) {
       showToast(err.message || 'Failed to schedule follow-up', 'error');
@@ -601,7 +635,7 @@ export const MyDayView: React.FC<MyDayViewProps> = ({
         }
         count++;
       }
-      showToast(`Scheduled ${count} active quotes for ${scheduledDate} at 10:30 AM!`, 'success');
+      showToast(`Scheduled ${count} active quotes for ${formatDDMMYYYY(scheduledDate)} at 10:30 AM!`, 'success');
       onRefresh();
     } catch (err: any) {
       showToast(err.message || 'Failed to batch schedule quotes', 'error');
@@ -668,24 +702,24 @@ export const MyDayView: React.FC<MyDayViewProps> = ({
         </div>
       </div>
 
-      {/* Mobile Compact KPI Strip (< sm): Overdue & Due Today first, zero vertical bloat */}
+      {/* Mobile Compact KPI Strip (< sm): Cupertino Segmented Filter Bar */}
       <div className="sm:hidden -mx-3 px-3 overflow-x-auto no-scrollbar pb-1">
-        <div className="flex items-center gap-1.5 min-w-max">
+        <div className="inline-flex items-center gap-1.5 p-1 rounded-2xl bg-slate-200/60 border border-slate-300/40 min-w-max">
           {/* Overdue */}
           <button
             type="button"
             onClick={() => setKpiFilter((prev) => (prev === 'overdue' ? 'all' : 'overdue'))}
-            className={`min-h-[34px] flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold ios-tap-active touch-manipulation transition shrink-0 border ${
+            className={`min-h-[38px] flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold ios-tap-active touch-manipulation transition shrink-0 ${
               kpiFilter === 'overdue'
-                ? 'bg-[#FF3B30] border-[#FF3B30] text-white shadow-xs'
-                : 'bg-[#FF3B30]/10 border-[#FF3B30]/25 text-[#FF3B30] hover:bg-[#FF3B30]/15'
+                ? 'bg-[#FF3B30] text-white shadow-xs'
+                : 'bg-white/80 text-slate-700 hover:bg-white'
             }`}
           >
             <span className={`h-2 w-2 rounded-full ${kpiFilter === 'overdue' ? 'bg-white' : 'bg-[#FF3B30]'}`} />
             <span>Overdue</span>
             <span
-              className={`px-1.5 py-0.2 rounded-full text-[11px] font-extrabold ${
-                kpiFilter === 'overdue' ? 'bg-black/20 text-white' : 'bg-[#FF3B30]/20 text-[#FF3B30]'
+              className={`px-1.5 py-0.2 rounded-md text-[11px] font-extrabold ${
+                kpiFilter === 'overdue' ? 'bg-black/20 text-white' : 'bg-[#FF3B30]/15 text-[#FF3B30]'
               }`}
             >
               {overdueFollowups.length}
@@ -696,17 +730,17 @@ export const MyDayView: React.FC<MyDayViewProps> = ({
           <button
             type="button"
             onClick={() => setKpiFilter((prev) => (prev === 'due_today' ? 'all' : 'due_today'))}
-            className={`min-h-[34px] flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold ios-tap-active touch-manipulation transition shrink-0 border ${
+            className={`min-h-[38px] flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold ios-tap-active touch-manipulation transition shrink-0 ${
               kpiFilter === 'due_today'
-                ? 'bg-[#007AFF] border-[#007AFF] text-white shadow-xs'
-                : 'bg-[#007AFF]/10 border-[#007AFF]/25 text-[#007AFF] hover:bg-[#007AFF]/15'
+                ? 'bg-[#007AFF] text-white shadow-xs'
+                : 'bg-white/80 text-slate-700 hover:bg-white'
             }`}
           >
             <span className={`h-2 w-2 rounded-full ${kpiFilter === 'due_today' ? 'bg-white' : 'bg-[#007AFF]'}`} />
             <span>Due Today</span>
             <span
-              className={`px-1.5 py-0.2 rounded-full text-[11px] font-extrabold ${
-                kpiFilter === 'due_today' ? 'bg-black/20 text-white' : 'bg-[#007AFF]/20 text-[#007AFF]'
+              className={`px-1.5 py-0.2 rounded-md text-[11px] font-extrabold ${
+                kpiFilter === 'due_today' ? 'bg-black/20 text-white' : 'bg-[#007AFF]/15 text-[#007AFF]'
               }`}
             >
               {dueTodayFollowups.length}
@@ -717,17 +751,17 @@ export const MyDayView: React.FC<MyDayViewProps> = ({
           <button
             type="button"
             onClick={() => setKpiFilter((prev) => (prev === 'no_next_action' ? 'all' : 'no_next_action'))}
-            className={`min-h-[34px] flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold ios-tap-active touch-manipulation transition shrink-0 border ${
+            className={`min-h-[38px] flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold ios-tap-active touch-manipulation transition shrink-0 ${
               kpiFilter === 'no_next_action'
-                ? 'bg-[#FF9500] border-[#FF9500] text-white shadow-xs'
-                : 'bg-[#FF9500]/10 border-[#FF9500]/25 text-[#FF9500] hover:bg-[#FF9500]/15'
+                ? 'bg-[#FF9500] text-white shadow-xs'
+                : 'bg-white/80 text-slate-700 hover:bg-white'
             }`}
           >
             <span className={`h-2 w-2 rounded-full ${kpiFilter === 'no_next_action' ? 'bg-white' : 'bg-[#FF9500]'}`} />
             <span>No Action</span>
             <span
-              className={`px-1.5 py-0.2 rounded-full text-[11px] font-extrabold ${
-                kpiFilter === 'no_next_action' ? 'bg-black/20 text-white' : 'bg-[#FF9500]/20 text-[#FF9500]'
+              className={`px-1.5 py-0.2 rounded-md text-[11px] font-extrabold ${
+                kpiFilter === 'no_next_action' ? 'bg-black/20 text-white' : 'bg-[#FF9500]/15 text-[#FF9500]'
               }`}
             >
               {quotationsWithNoNextAction.length}
@@ -738,17 +772,17 @@ export const MyDayView: React.FC<MyDayViewProps> = ({
           <button
             type="button"
             onClick={() => setKpiFilter((prev) => (prev === 'upcoming' ? 'all' : 'upcoming'))}
-            className={`min-h-[34px] flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold ios-tap-active touch-manipulation transition shrink-0 border ${
+            className={`min-h-[38px] flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold ios-tap-active touch-manipulation transition shrink-0 ${
               kpiFilter === 'upcoming'
-                ? 'bg-slate-800 border-slate-900 text-white shadow-xs'
-                : 'bg-slate-200/80 border-slate-300/70 text-slate-700 hover:bg-slate-300/80'
+                ? 'bg-slate-900 text-white shadow-xs'
+                : 'bg-white/80 text-slate-700 hover:bg-white'
             }`}
           >
-            <span className={`h-2 w-2 rounded-full ${kpiFilter === 'upcoming' ? 'bg-white' : 'bg-slate-400'}`} />
+            <span className={`h-2 w-2 rounded-full ${kpiFilter === 'upcoming' ? 'bg-white' : 'bg-slate-400]'}`} />
             <span>Upcoming</span>
             <span
-              className={`px-1.5 py-0.2 rounded-full text-[11px] font-extrabold ${
-                kpiFilter === 'upcoming' ? 'bg-slate-700 text-white' : 'bg-slate-300 text-slate-800'
+              className={`px-1.5 py-0.2 rounded-md text-[11px] font-extrabold ${
+                kpiFilter === 'upcoming' ? 'bg-white/20 text-white' : 'bg-slate-200 text-slate-800'
               }`}
             >
               {upcomingFollowups.length}
@@ -760,7 +794,7 @@ export const MyDayView: React.FC<MyDayViewProps> = ({
             <button
               type="button"
               onClick={() => setKpiFilter('all')}
-              className="min-h-[34px] flex items-center gap-1 px-3 py-1 rounded-full text-xs font-semibold bg-white border border-slate-300 text-slate-600 hover:bg-slate-50 ios-tap-active touch-manipulation transition shrink-0 shadow-2xs"
+              className="min-h-[38px] flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-bold bg-white text-slate-600 hover:bg-slate-50 ios-tap-active touch-manipulation transition shrink-0 shadow-2xs border border-slate-200"
             >
               <span>View All</span>
               <X className="w-3.5 h-3.5" />
@@ -1136,15 +1170,24 @@ export const MyDayView: React.FC<MyDayViewProps> = ({
           <input
             type="checkbox"
             checked={
-              filteredFollowups.length > 0 && selectedIds.size === filteredFollowups.length
+              priorityFollowups.length > 0 &&
+              priorityFollowups.every((f) => selectedIds.has(f.id))
             }
-            onChange={handleToggleSelectAll}
+            onChange={() => {
+              const targetList =
+                kpiFilter === 'all' && !showLegacyBacklog ? priorityFollowups : filteredFollowups;
+              if (targetList.length > 0 && targetList.every((f) => selectedIds.has(f.id))) {
+                setSelectedIds(new Set());
+              } else {
+                setSelectedIds(new Set(targetList.map((f) => f.id)));
+              }
+            }}
             className="h-4 w-4 rounded border-slate-300 text-teal-600 focus:ring-teal-500"
             title="Select all displayed leads"
           />
           <span className="text-xs font-bold uppercase tracking-wider text-slate-700">
             {kpiFilter === 'all'
-              ? `Actionable Leads (${filteredFollowups.length})`
+              ? `Today & Priority Focus (${priorityFollowups.length})`
               : kpiFilter === 'overdue'
               ? `Overdue Leads (${filteredFollowups.length})`
               : kpiFilter === 'due_today'
@@ -1156,25 +1199,30 @@ export const MyDayView: React.FC<MyDayViewProps> = ({
         </div>
 
         <span className="text-[11px] text-slate-500 font-medium">
-          Showing {filteredFollowups.length} item{filteredFollowups.length === 1 ? '' : 's'}
+          Showing {kpiFilter === 'all' ? priorityFollowups.length : filteredFollowups.length} item
+          {(kpiFilter === 'all' ? priorityFollowups.length : filteredFollowups.length) === 1 ? '' : 's'}
         </span>
       </div>
 
-      {/* Main Workload Render (List or Cards) */}
+      {/* Main Workload Render (Today & Priority Focus) */}
       {kpiFilter !== 'no_next_action' && (
         <>
-          {filteredFollowups.length === 0 ? (
+          {priorityFollowups.length === 0 ? (
             /* Empty State */
             <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center shadow-2xs">
               <Sparkles className="mx-auto h-7 w-7 text-teal-600 mb-2" />
               <p className="text-sm font-semibold text-slate-800">
                 {activeFiltersCount > 0
                   ? 'No follow-ups match your current filters'
+                  : legacyBacklogFollowups.length > 0
+                  ? 'All caught up on today’s priority leads!'
                   : 'All caught up! No pending follow-ups in this view.'}
               </p>
               <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
                 {activeFiltersCount > 0
                   ? 'Try clearing some filters or searching with a different client name or quotation number.'
+                  : legacyBacklogFollowups.length > 0
+                  ? `${legacyBacklogFollowups.length} older bulk-dated backlog leads are grouped cleanly below so they don’t crowd your day.`
                   : 'Check the upcoming pipeline or set next actions for active quotes below.'}
               </p>
               {activeFiltersCount > 0 && (
@@ -1188,7 +1236,7 @@ export const MyDayView: React.FC<MyDayViewProps> = ({
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 sm:gap-2.5">
-              {filteredFollowups.map((item) => {
+              {priorityFollowups.map((item) => {
                 const quote = item.quotation;
                 const fullQuotation =
                   quotations.find((q) => q.id === item.quotation_id) ||
@@ -1229,9 +1277,107 @@ export const MyDayView: React.FC<MyDayViewProps> = ({
                 );
               })}
             </div>
-    )}
-  </>
-)}
+          )}
+
+          {/* Collapsible Legacy Bulk Overdue Backlog (keeps My Day focused while letting you triage backlog in 1 click) */}
+          {kpiFilter === 'all' && legacyBacklogFollowups.length > 0 && (
+            <section className="rounded-2xl border border-rose-200/80 bg-rose-50/40 overflow-hidden shadow-2xs">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-4 py-3">
+                <button
+                  type="button"
+                  onClick={() => setShowLegacyBacklog((prev) => !prev)}
+                  className="flex items-center gap-2.5 text-left min-w-0 flex-1"
+                >
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-rose-100 text-rose-700 border border-rose-200">
+                    <AlertCircle className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs sm:text-sm font-bold text-rose-950">
+                        Legacy Overdue Backlog ({legacyBacklogFollowups.length})
+                      </span>
+                      <span className="rounded-md bg-white border border-rose-200 px-1.5 py-0.5 text-[10px] font-bold text-rose-800 font-mono">
+                        {formatIndianCurrency(legacyBacklogValue)}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-rose-800/80 truncate">
+                      Older / bulk-dated follow-ups (&gt;14 days overdue) — separated from today’s priority focus
+                    </p>
+                  </div>
+                </button>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedIds(new Set(legacyBacklogFollowups.map((f) => f.id)));
+                      setBulkRescheduleOpen(true);
+                    }}
+                    className="rounded-xl bg-white border border-rose-300 hover:bg-rose-100 px-3 py-1.5 text-xs font-bold text-rose-900 transition shadow-2xs"
+                  >
+                    Reschedule All ({legacyBacklogFollowups.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowLegacyBacklog((prev) => !prev)}
+                    className="inline-flex items-center gap-1 rounded-xl bg-rose-600 hover:bg-rose-700 px-3 py-1.5 text-xs font-bold text-white transition shadow-2xs"
+                  >
+                    <span>{showLegacyBacklog ? 'Hide' : 'Review'}</span>
+                    {showLegacyBacklog ? (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {showLegacyBacklog && (
+                <div className="border-t border-rose-200/70 p-3 bg-white/70 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 sm:gap-2.5">
+                  {legacyBacklogFollowups.map((item) => {
+                    const quote = item.quotation;
+                    const fullQuotation =
+                      quotations.find((q) => q.id === item.quotation_id) ||
+                      (quote
+                        ? ({
+                            ...quote,
+                            id: item.quotation_id,
+                            workspace_id: item.workspace_id,
+                            source_id: item.quotation_id,
+                            source_status: quote.app_status,
+                            is_active: true,
+                            items: [],
+                            grand_total: quote.quotation_price,
+                            created_at: quote.quotation_date || item.created_at,
+                            updated_at: item.updated_at,
+                          } as unknown as Quotation)
+                        : null);
+                    if (!fullQuotation) return null;
+                    return (
+                      <UnifiedLeadCard
+                        key={item.id}
+                        quotation={fullQuotation}
+                        followup={item}
+                        isSelected={selectedIds.has(item.id)}
+                        showCheckbox={true}
+                        onToggleSelect={(id, e) => handleToggleSelect(item.id, e)}
+                        onOpenQuotation={onOpenQuotation}
+                        onOpenDoneModal={onOpenDoneModal}
+                        onOpenRecordAction={(q, initialType) =>
+                          setActionModalQuote({ quote: q, initialType })
+                        }
+                        onOpenRescheduleModal={onOpenRescheduleModal}
+                        onQuickUpdateTemp={handleQuickUpdateTemp}
+                        activeUser={activeUser}
+                      />
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          )}
+        </>
+      )}
 
       {/* SECTION: NO NEXT ACTION (PRD Section 44 & 107) */}
       {(kpiFilter === 'all' || kpiFilter === 'no_next_action') &&

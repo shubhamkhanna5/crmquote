@@ -18,8 +18,8 @@ import {
 } from 'lucide-react';
 import { Quotation, FollowUp, DashboardMetrics, Temperature, Priority, AppStatus, ActiveUser, isTrialRecord } from '../types';
 import { api } from '../services/api';
-import { formatIndianCurrency } from '../../server/normalizer';
-import { parsePoolDimensions } from '../utils/poolUtils';
+import { formatIndianCurrency, normalizeClientBaseName } from '../../server/normalizer';
+import { parsePoolDimensions, formatPoolSize } from '../utils/poolUtils';
 import { useToast } from './Toast';
 import { RecordActionModal } from './RecordActionModal';
 import {
@@ -29,6 +29,7 @@ import {
 import {
   getQuickScheduleDate,
   generateWhatsAppUrl,
+  isCallablePhone,
   STAGE_OPTIONS,
   TEMPERATURE_OPTIONS,
 } from '../utils/quotationActions';
@@ -86,19 +87,23 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
   const [updatingQuoteId, setUpdatingQuoteId] = useState<string | null>(null);
   const [actionModalQuote, setActionModalQuote] = useState<Quotation | null>(null);
 
-  // Close modals on Escape key
+  // Close modals on Escape key (capture phase)
   React.useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (actionModalQuote) {
+          e.preventDefault();
+          e.stopPropagation();
           setActionModalQuote(null);
         } else if (showFiltersModal) {
+          e.preventDefault();
+          e.stopPropagation();
           setShowFiltersModal(false);
         }
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [actionModalQuote, showFiltersModal]);
 
   const handleQuickSchedule = async (quote: Quotation, daysAhead: number) => {
@@ -184,25 +189,43 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
     [validUserQuotes]
   );
 
+  // Deduplicate active pipeline by unique client (keeping latest active quote per client)
+  // Prevents duplicate/revised quotes for the same client from inflating pipeline value
+  const uniqueActiveQuotes = useMemo(() => {
+    const byClient = new Map<string, Quotation>();
+    for (const q of activeQuotations) {
+      const digits = (q.contact_number || '').replace(/\D/g, '');
+      const key =
+        digits.length >= 10
+          ? `p:${digits.slice(-10)}`
+          : `n:${normalizeClientBaseName(q.client_name) || q.id}`;
+      const existing = byClient.get(key);
+      if (!existing || (q.quotation_date || '') >= (existing.quotation_date || '')) {
+        byClient.set(key, q);
+      }
+    }
+    return Array.from(byClient.values());
+  }, [activeQuotations]);
+
   const activeQuotedValue = useMemo(
-    () => activeQuotations.reduce((sum, q) => sum + (q.quotation_price || 0), 0),
-    [activeQuotations]
+    () => uniqueActiveQuotes.reduce((sum, q) => sum + (q.quotation_price || 0), 0),
+    [uniqueActiveQuotes]
   );
 
   const hotValue = useMemo(
     () =>
-      activeQuotations
+      uniqueActiveQuotes
         .filter((q) => q.temperature === 'hot')
         .reduce((sum, q) => sum + (q.quotation_price || 0), 0),
-    [activeQuotations]
+    [uniqueActiveQuotes]
   );
 
   const warmValue = useMemo(
     () =>
-      activeQuotations
+      uniqueActiveQuotes
         .filter((q) => q.temperature === 'warm')
         .reduce((sum, q) => sum + (q.quotation_price || 0), 0),
-    [activeQuotations]
+    [uniqueActiveQuotes]
   );
 
   const wonQuotedValue = useMemo(
@@ -434,7 +457,9 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
           <p className="text-lg sm:text-xl font-bold text-cyan-400">
             {formatIndianCurrency(activeQuotedValue)}
           </p>
-          <p className="text-[10px] text-slate-500">{activeQuotations.length} active quotations</p>
+          <p className="text-[10px] text-slate-500">
+            {uniqueActiveQuotes.length} unique clients ({activeQuotations.length} quotes)
+          </p>
         </div>
         <div>
           <span className="text-[11px] font-medium text-rose-400">🔥 Hot Value</span>
@@ -550,15 +575,28 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
 
       {/* Filter Modal / Drawer */}
       {showFiltersModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
-          <div className="relative w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-5 shadow-2xl text-slate-100 max-h-[90vh] overflow-y-auto space-y-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowFiltersModal(false);
+          }}
+        >
+          <div
+            className="relative w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-5 shadow-2xl text-slate-100 max-h-[90vh] overflow-y-auto space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h3 className="font-bold text-white flex items-center gap-2">
                 <Filter className="w-4 h-4 text-cyan-400" />
                 Filter Quotations
               </h3>
               <button
-                onClick={() => setShowFiltersModal(false)}
+                type="button"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setShowFiltersModal(false);
+                }}
                 className="rounded-lg p-1 text-slate-400 hover:text-white"
               >
                 <X className="w-5 h-5" />
@@ -828,7 +866,7 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
                         {q.pool_dimensions ? (
                           <div className="mt-1 flex items-center gap-1.5 flex-wrap">
                             <span className="inline-flex items-center gap-1 rounded bg-slate-800 border border-slate-700/80 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300">
-                              📏 {parsePoolDimensions(q.pool_dimensions)?.formatted || q.pool_dimensions}
+                              📏 {formatPoolSize(q.pool_dimensions)}
                             </span>
                             {parsePoolDimensions(q.pool_dimensions)?.surfaceAreaSqFt ? (
                               <span className="text-[10px] text-slate-400 font-mono">
@@ -984,29 +1022,35 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
                         onClick={(e) => e.stopPropagation()}
                       >
                         <div className="flex items-center justify-end gap-1.5">
-                          <a
-                            href={`tel:${phoneClean}`}
-                            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-emerald-400 transition"
-                            title="Call client"
-                          >
-                            <Phone className="w-4 h-4" />
-                          </a>
-                          <a
-                            href={generateWhatsAppUrl(
-                              q.contact_number,
-                              q.client_name,
-                              q.pool_type,
-                              q.quotation_price,
-                              q.sender_name,
-                              activeUser
-                            )}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-emerald-400 transition"
-                            title="Open pre-filled WhatsApp follow-up"
-                          >
-                            <MessageCircle className="w-4 h-4" />
-                          </a>
+                          {isCallablePhone(q.contact_number) ? (
+                            <>
+                              <a
+                                href={`tel:${phoneClean}`}
+                                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-emerald-400 transition"
+                                title="Call client"
+                              >
+                                <Phone className="w-4 h-4" />
+                              </a>
+                              <a
+                                href={generateWhatsAppUrl(
+                                  q.contact_number,
+                                  q.client_name,
+                                  q.pool_type,
+                                  q.quotation_price,
+                                  q.sender_name,
+                                  activeUser
+                                )}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-emerald-400 transition"
+                                title="Open pre-filled WhatsApp follow-up"
+                              >
+                                <MessageCircle className="w-4 h-4" />
+                              </a>
+                            </>
+                          ) : (
+                            <span className="text-[10px] text-slate-500 px-1.5">No phone</span>
+                          )}
                           {q.next_followup ? (
                             <button
                               onClick={() => onOpenDoneModal(q.next_followup!)}

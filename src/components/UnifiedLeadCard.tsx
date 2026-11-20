@@ -15,9 +15,9 @@ import {
 } from 'lucide-react';
 import { FollowUp, Quotation, Temperature, AppStatus } from '../types';
 import { formatIndianCurrency } from '../../server/normalizer';
-import { parsePoolDimensions } from '../utils/poolUtils';
+import { formatPoolSize } from '../utils/poolUtils';
 import { getQuotationLocation } from '../utils/locationUtils';
-import { generateWhatsAppUrl } from '../utils/quotationActions';
+import { generateWhatsAppUrl, isCallablePhone } from '../utils/quotationActions';
 import { getDisplayNote } from '../utils/notesUtils';
 import { formatDDMMYYYY } from '../utils/dateUtils';
 import { computeQuotationPriority } from '../utils/priorityUtils';
@@ -37,17 +37,10 @@ export interface UnifiedLeadCardProps {
 }
 
 /**
- * Returns formatted pool dimension guaranteeing both length and width are displayed clearly
+ * Returns formatted pool dimension guaranteeing clean rounded measurements
  */
 export function formatPoolDimensions(raw?: string | null): string {
-  if (!raw || !raw.trim()) return '';
-  const parsed = parsePoolDimensions(raw);
-  if (parsed && parsed.length && parsed.width) {
-    const formatNum = (num: number) => (Number.isInteger(num) ? num.toString() : num.toFixed(1));
-    const depthPart = parsed.depth ? ` × ${formatNum(parsed.depth)}` : '';
-    return `${formatNum(parsed.length)} × ${formatNum(parsed.width)}${depthPart} ${parsed.unit || 'ft'}`;
-  }
-  return raw;
+  return formatPoolSize(raw);
 }
 
 export const UnifiedLeadCard: React.FC<UnifiedLeadCardProps> = ({
@@ -69,13 +62,18 @@ export const UnifiedLeadCard: React.FC<UnifiedLeadCardProps> = ({
   const isNoNextAction = !followup && !quotation.next_followup;
 
   const rawPhone = quotation.contact_number || '';
-  const cleanPhone = rawPhone.replace(/\D/g, '');
-  const waPhone = cleanPhone.startsWith('91')
-    ? cleanPhone
-    : cleanPhone.length === 10
-    ? `91${cleanPhone}`
-    : cleanPhone;
-
+  const hasValidPhone = isCallablePhone(rawPhone);
+  const waUrl = hasValidPhone
+    ? generateWhatsAppUrl(
+        quotation.contact_number,
+        quotation.client_name,
+        quotation.pool_type,
+        quotation.quotation_price,
+        quotation.sender_name,
+        activeUser
+      )
+    : '';
+  const formattedPoolDims = formatPoolSize(quotation.pool_dimensions);
   const location = getQuotationLocation(quotation);
 
   // Temperature icon & badge
@@ -144,45 +142,6 @@ export const UnifiedLeadCard: React.FC<UnifiedLeadCardProps> = ({
       );
     }
     return null;
-  };
-
-  // Immediate Outcome Trigger Handlers
-  const handleCallClick = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (rawPhone) {
-      window.location.href = `tel:${rawPhone.replace(/\s+/g, '')}`;
-    }
-    // Immediately open outcome sheet so follow-up is logged
-    setTimeout(() => {
-      if (followup) {
-        onOpenDoneModal(followup);
-      } else {
-        onOpenRecordAction(quotation, 'Call');
-      }
-    }, 450);
-  };
-
-  const handleWhatsAppClick = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (waPhone) {
-      const waUrl = generateWhatsAppUrl(
-        quotation.contact_number,
-        quotation.client_name,
-        quotation.pool_type,
-        quotation.quotation_price,
-        quotation.sender_name,
-        activeUser
-      );
-      window.open(waUrl, '_blank', 'noopener,noreferrer');
-    }
-    // Immediately open outcome sheet so follow-up is logged
-    setTimeout(() => {
-      if (followup) {
-        onOpenDoneModal(followup);
-      } else {
-        onOpenRecordAction(quotation, 'WhatsApp');
-      }
-    }, 450);
   };
 
   const handleDoneClick = (e: React.MouseEvent) => {
@@ -272,6 +231,17 @@ export const UnifiedLeadCard: React.FC<UnifiedLeadCardProps> = ({
           </div>
           <div>{renderTempBadge()}</div>
         </div>
+
+        {(quotation.pool_type || formattedPoolDims) && (
+          <div className="flex items-center gap-1.5 text-[11px] text-slate-500 truncate">
+            {quotation.pool_type && <span className="font-medium text-slate-600 truncate">{quotation.pool_type}</span>}
+            {formattedPoolDims && (
+              <span className="font-mono text-[10px] text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded shrink-0">
+                📏 {formattedPoolDims}
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Touchpoint / Follow-up Notes (only when there are actual user notes) */}
@@ -289,41 +259,43 @@ export const UnifiedLeadCard: React.FC<UnifiedLeadCardProps> = ({
 
       {/* TIER 3: Actions Grouped at Bottom */}
       <div
-        className="pt-1.5 border-t border-slate-100 space-y-1"
+        className="pt-2 border-t border-slate-100 space-y-1.5"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Primary 3-column action row: Call, WhatsApp, Done */}
-        <div className="grid grid-cols-3 gap-1 sm:gap-1.5">
+        {/* Primary 3-column action row: Call, WhatsApp, Done with full thumb-friendly touch targets */}
+        <div className="grid grid-cols-3 gap-1.5">
           {/* 1. Call Button */}
-          {rawPhone ? (
-            <button
-              type="button"
-              onClick={handleCallClick}
-              className="min-h-[34px] sm:min-h-[38px] flex items-center justify-center gap-1 rounded-xl bg-[#34C759]/12 border border-[#34C759]/30 py-1 px-1.5 text-[11px] sm:text-xs font-bold text-[#248A3D] ios-tap-active touch-manipulation transition shadow-2xs hover:bg-[#34C759]/20"
-              title={`Call ${quotation.client_name} & log outcome`}
+          {hasValidPhone ? (
+            <a
+              href={`tel:${rawPhone.replace(/\s+/g, '')}`}
+              onClick={(e) => e.stopPropagation()}
+              className="min-h-[40px] flex items-center justify-center gap-1.5 rounded-xl bg-[#34C759]/12 border border-[#34C759]/30 py-2 px-2 text-xs font-bold text-[#248A3D] ios-tap-active touch-manipulation transition shadow-2xs hover:bg-[#34C759]/20"
+              title={`Call ${quotation.client_name}`}
             >
-              <Phone className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-[#248A3D] shrink-0" />
+              <Phone className="w-3.5 h-3.5 text-[#248A3D] shrink-0" />
               <span>Call</span>
-            </button>
+            </a>
           ) : (
-            <div className="min-h-[34px] sm:min-h-[38px] flex items-center justify-center rounded-xl bg-slate-50 border border-slate-200 text-[10px] text-slate-400 font-medium">
+            <div className="min-h-[40px] flex items-center justify-center rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-400 font-medium">
               No Phone
             </div>
           )}
 
           {/* 2. WhatsApp Button */}
-          {waPhone ? (
-            <button
-              type="button"
-              onClick={handleWhatsAppClick}
-              className="min-h-[34px] sm:min-h-[38px] flex items-center justify-center gap-1 rounded-xl bg-[#25D366] py-1 px-1.5 text-[11px] sm:text-xs font-bold text-white ios-tap-active touch-manipulation transition shadow-2xs hover:bg-[#20BD5A]"
-              title="Open WhatsApp & log outcome"
+          {hasValidPhone && waUrl ? (
+            <a
+              href={waUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => e.stopPropagation()}
+              className="min-h-[40px] flex items-center justify-center gap-1.5 rounded-xl bg-[#25D366] py-2 px-2 text-xs font-bold text-white ios-tap-active touch-manipulation transition shadow-2xs hover:bg-[#20BD5A]"
+              title="Open pre-filled WhatsApp follow-up"
             >
-              <MessageCircle className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" />
+              <MessageCircle className="w-3.5 h-3.5 shrink-0" />
               <span>WhatsApp</span>
-            </button>
+            </a>
           ) : (
-            <div className="min-h-[34px] sm:min-h-[38px] flex items-center justify-center rounded-xl bg-slate-50 border border-slate-200 text-[10px] text-slate-400 font-medium">
+            <div className="min-h-[40px] flex items-center justify-center rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-400 font-medium">
               No WA
             </div>
           )}
@@ -332,34 +304,34 @@ export const UnifiedLeadCard: React.FC<UnifiedLeadCardProps> = ({
           <button
             type="button"
             onClick={handleDoneClick}
-            className="min-h-[34px] sm:min-h-[38px] flex items-center justify-center gap-1 rounded-xl bg-[#007AFF] hover:bg-[#0066D6] py-1 px-1.5 text-[11px] sm:text-xs font-bold text-white ios-tap-active touch-manipulation transition shadow-2xs"
+            className="min-h-[40px] flex items-center justify-center gap-1.5 rounded-xl bg-[#007AFF] hover:bg-[#0066D6] py-2 px-2 text-xs font-bold text-white ios-tap-active touch-manipulation transition shadow-2xs"
             title="Mark follow-up recorded (Note: Done records the touchpoint, does not win deal)"
           >
-            <CheckCircle2 className="w-3 h-3 sm:w-3.5 sm:h-3.5 stroke-[2.5]" />
+            <CheckCircle2 className="w-3.5 h-3.5 stroke-[2.5]" />
             <span>Done</span>
           </button>
         </div>
 
         {/* Secondary Row: Reschedule (if follow-up exists) + Details */}
-        <div className="flex items-center justify-between gap-1.5 pt-0.5 text-xs">
+        <div className="flex items-center justify-between gap-2 pt-0.5 text-xs">
           {followup && onOpenRescheduleModal ? (
             <button
               type="button"
               onClick={() => onOpenRescheduleModal(followup)}
-              className="flex-1 min-h-[26px] sm:min-h-[28px] flex items-center justify-center gap-1 rounded-lg border border-slate-200/90 bg-slate-50 hover:bg-slate-100 py-0.5 px-2 text-[10px] sm:text-[11px] font-semibold text-slate-700 ios-tap-active touch-manipulation transition"
+              className="flex-1 min-h-[32px] flex items-center justify-center gap-1.5 rounded-xl border border-slate-200/90 bg-slate-50 hover:bg-slate-100 py-1 px-2.5 text-[11px] font-semibold text-slate-700 ios-tap-active touch-manipulation transition"
               title="Reschedule this follow-up"
             >
-              <Calendar className="w-2.5 h-2.5 text-slate-500" />
+              <Calendar className="w-3 h-3 text-slate-500" />
               <span>Reschedule</span>
             </button>
           ) : (
             <button
               type="button"
               onClick={() => onOpenRecordAction(quotation, 'Call')}
-              className="flex-1 min-h-[26px] sm:min-h-[28px] flex items-center justify-center gap-1 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 py-0.5 px-2 text-[10px] sm:text-[11px] font-semibold text-amber-800 ios-tap-active touch-manipulation transition"
+              className="flex-1 min-h-[32px] flex items-center justify-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 py-1 px-2.5 text-[11px] font-semibold text-amber-800 ios-tap-active touch-manipulation transition"
               title="Set next action for this quotation"
             >
-              <Calendar className="w-2.5 h-2.5 text-amber-600" />
+              <Calendar className="w-3 h-3 text-amber-600" />
               <span>+ Set Next Action</span>
             </button>
           )}
@@ -367,11 +339,11 @@ export const UnifiedLeadCard: React.FC<UnifiedLeadCardProps> = ({
           <button
             type="button"
             onClick={handleCardClick}
-            className="min-h-[26px] sm:min-h-[28px] px-2.5 flex items-center justify-center gap-1 rounded-lg border border-slate-200/90 bg-slate-50 hover:bg-slate-100 text-[10px] sm:text-[11px] font-medium text-slate-600 ios-tap-active touch-manipulation transition"
+            className="min-h-[32px] px-3 flex items-center justify-center gap-1 rounded-xl border border-slate-200/90 bg-slate-50 hover:bg-slate-100 text-[11px] font-medium text-slate-600 ios-tap-active touch-manipulation transition"
             title="Open Quotation Details"
           >
             <span>Details</span>
-            <ExternalLink className="w-2.5 h-2.5 text-slate-400" />
+            <ExternalLink className="w-3 h-3 text-slate-400" />
           </button>
         </div>
       </div>

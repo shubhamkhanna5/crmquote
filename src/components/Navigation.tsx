@@ -12,8 +12,7 @@ import {
   Users,
 } from 'lucide-react';
 import { PWAInstallButton } from './PWAInstallButton';
-import { GoogleCalendarButton } from './GoogleCalendarButton';
-import { SyncRun, ActiveUser, FollowUp, Quotation } from '../types';
+import { SyncRun, ActiveUser } from '../types';
 
 export type ActiveTab = 'today' | 'quotations' | 'clients' | 'calendar' | 'settings';
 
@@ -268,10 +267,6 @@ export const Navigation: React.FC<NavigationProps> = ({
             )}
           </div>
 
-          <div className="flex items-center justify-center">
-            <GoogleCalendarButton variant="pill" />
-          </div>
-
           <PWAInstallButton />
         </div>
       </aside>
@@ -280,28 +275,28 @@ export const Navigation: React.FC<NavigationProps> = ({
       <nav
         id="mobile-bottom-nav"
         aria-label="iOS Mobile Navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 flex items-center justify-around border-t border-black/[0.08] ios-nav-glass px-1 py-1 pb-safe shadow-[0_-2px_10px_rgba(0,0,0,0.03)]"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 flex items-center justify-around border-t border-black/[0.08] ios-nav-glass px-2 py-1 pb-safe shadow-[0_-4px_20px_rgba(0,0,0,0.04)]"
       >
         {/* 1. My Day */}
         <button
           id="mobile-nav-today"
           type="button"
           onClick={() => onTabChange('today')}
-          className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-0.5 min-h-[44px] touch-manipulation ios-tap-active ${
+          className={`flex flex-1 flex-col items-center justify-center gap-1 py-1 min-h-[48px] touch-manipulation ios-tap-active ${
             activeTab === 'today'
               ? 'text-[#007AFF]'
               : 'text-[#8E8E93] hover:text-slate-700'
           }`}
         >
           <div className="relative">
-            <CheckCircle2 className={`w-5 h-5 ${activeTab === 'today' ? 'stroke-[2.5]' : 'stroke-[1.75]'}`} />
+            <CheckCircle2 className={`w-5 h-5 ${activeTab === 'today' ? 'stroke-[2.5]' : 'stroke-[1.8]'}`} />
             {totalPendingAction > 0 && (
-              <span className="absolute -top-1.5 -right-2.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#FF3B30] px-1 text-[9px] font-black text-white shadow-2xs border border-white">
+              <span className="absolute -top-1.5 -right-3 flex h-4 min-w-[18px] items-center justify-center rounded-full bg-[#FF3B30] px-1 text-[9px] font-black text-white shadow-2xs border-2 border-white">
                 {totalPendingAction}
               </span>
             )}
           </div>
-          <span className={`text-[10px] tracking-tight ${activeTab === 'today' ? 'font-semibold' : 'font-medium'}`}>
+          <span className={`text-[10px] tracking-tight ${activeTab === 'today' ? 'font-bold' : 'font-medium'}`}>
             My Day
           </span>
         </button>
@@ -311,14 +306,14 @@ export const Navigation: React.FC<NavigationProps> = ({
           id="mobile-nav-quotes"
           type="button"
           onClick={() => onTabChange('quotations')}
-          className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-0.5 min-h-[44px] touch-manipulation ios-tap-active ${
+          className={`flex flex-1 flex-col items-center justify-center gap-1 py-1 min-h-[48px] touch-manipulation ios-tap-active ${
             activeTab === 'quotations'
               ? 'text-[#007AFF]'
               : 'text-[#8E8E93] hover:text-slate-700'
           }`}
         >
-          <FileSpreadsheet className={`w-5 h-5 ${activeTab === 'quotations' ? 'stroke-[2.5]' : 'stroke-[1.75]'}`} />
-          <span className={`text-[10px] tracking-tight ${activeTab === 'quotations' ? 'font-semibold' : 'font-medium'}`}>
+          <FileSpreadsheet className={`w-5 h-5 ${activeTab === 'quotations' ? 'stroke-[2.5]' : 'stroke-[1.8]'}`} />
+          <span className={`text-[10px] tracking-tight ${activeTab === 'quotations' ? 'font-bold' : 'font-medium'}`}>
             Quotes
           </span>
         </button>
@@ -328,14 +323,14 @@ export const Navigation: React.FC<NavigationProps> = ({
           id="mobile-nav-clients"
           type="button"
           onClick={() => onTabChange('clients')}
-          className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-0.5 min-h-[44px] touch-manipulation ios-tap-active ${
+          className={`flex flex-1 flex-col items-center justify-center gap-1 py-1 min-h-[48px] touch-manipulation ios-tap-active ${
             activeTab === 'clients'
               ? 'text-[#007AFF]'
               : 'text-[#8E8E93] hover:text-slate-700'
           }`}
         >
-          <Users className={`w-5 h-5 ${activeTab === 'clients' ? 'stroke-[2.5]' : 'stroke-[1.75]'}`} />
-          <span className={`text-[10px] tracking-tight ${activeTab === 'clients' ? 'font-semibold' : 'font-medium'}`}>
+          <Users className={`w-5 h-5 ${activeTab === 'clients' ? 'stroke-[2.5]' : 'stroke-[1.8]'}`} />
+          <span className={`text-[10px] tracking-tight ${activeTab === 'clients' ? 'font-bold' : 'font-medium'}`}>
             Clients
           </span>
         </button>
@@ -345,14 +340,14 @@ export const Navigation: React.FC<NavigationProps> = ({
           id="mobile-nav-calendar"
           type="button"
           onClick={() => onTabChange('calendar')}
-          className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-0.5 min-h-[44px] touch-manipulation ios-tap-active ${
+          className={`flex flex-1 flex-col items-center justify-center gap-1 py-1 min-h-[48px] touch-manipulation ios-tap-active ${
             activeTab === 'calendar'
               ? 'text-[#007AFF]'
               : 'text-[#8E8E93] hover:text-slate-700'
           }`}
         >
-          <CalendarDays className={`w-5 h-5 ${activeTab === 'calendar' ? 'stroke-[2.5]' : 'stroke-[1.75]'}`} />
-          <span className={`text-[10px] tracking-tight ${activeTab === 'calendar' ? 'font-semibold' : 'font-medium'}`}>
+          <CalendarDays className={`w-5 h-5 ${activeTab === 'calendar' ? 'stroke-[2.5]' : 'stroke-[1.8]'}`} />
+          <span className={`text-[10px] tracking-tight ${activeTab === 'calendar' ? 'font-bold' : 'font-medium'}`}>
             Calendar
           </span>
         </button>
@@ -362,14 +357,14 @@ export const Navigation: React.FC<NavigationProps> = ({
           id="mobile-nav-settings"
           type="button"
           onClick={() => onTabChange('settings')}
-          className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-0.5 min-h-[44px] touch-manipulation ios-tap-active ${
+          className={`flex flex-1 flex-col items-center justify-center gap-1 py-1 min-h-[48px] touch-manipulation ios-tap-active ${
             activeTab === 'settings'
               ? 'text-[#007AFF]'
               : 'text-[#8E8E93] hover:text-slate-700'
           }`}
         >
-          <Settings className={`w-5 h-5 ${activeTab === 'settings' ? 'stroke-[2.5]' : 'stroke-[1.75]'}`} />
-          <span className={`text-[10px] tracking-tight ${activeTab === 'settings' ? 'font-semibold' : 'font-medium'}`}>
+          <Settings className={`w-5 h-5 ${activeTab === 'settings' ? 'stroke-[2.5]' : 'stroke-[1.8]'}`} />
+          <span className={`text-[10px] tracking-tight ${activeTab === 'settings' ? 'font-bold' : 'font-medium'}`}>
             Settings
           </span>
         </button>

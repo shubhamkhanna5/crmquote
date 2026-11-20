@@ -1,0 +1,64 @@
+import type { Request, Response } from 'express';
+import { createExpressApp } from './app';
+
+let appInstance: ReturnType<typeof createExpressApp> | null = null;
+
+function getApp() {
+  if (!appInstance) {
+    appInstance = createExpressApp();
+  }
+  return appInstance;
+}
+
+export default function handler(req: Request & { query?: Record<string, any> }, res: Response) {
+  try {
+    const customReq = req as any;
+    let resolvedUrl: string = customReq.url || '/';
+
+    const isInternalPath =
+      resolvedUrl === '/' ||
+      resolvedUrl === '/api' ||
+      resolvedUrl.startsWith('/api?') ||
+      resolvedUrl.includes('index.js') ||
+      resolvedUrl.includes('index');
+
+    if (isInternalPath) {
+      const forwardedUri =
+        customReq.headers?.['x-forwarded-uri'] ||
+        customReq.headers?.['x-invoke-path'] ||
+        customReq.headers?.['x-original-url'];
+
+      if (typeof forwardedUri === 'string' && (forwardedUri.startsWith('/api/') || forwardedUri === '/api')) {
+        resolvedUrl = forwardedUri;
+      } else if (
+        customReq.headers?.['x-matched-path'] &&
+        typeof customReq.headers['x-matched-path'] === 'string' &&
+        customReq.headers['x-matched-path'].startsWith('/api/') &&
+        !customReq.headers['x-matched-path'].includes('index')
+      ) {
+        resolvedUrl = customReq.headers['x-matched-path'];
+      } else if (customReq.headers?.['x-now-route-matches']) {
+        const match = String(customReq.headers['x-now-route-matches']).match(/1=([^&]+)/);
+        if (match && match[1]) {
+          resolvedUrl = `/api/${decodeURIComponent(match[1])}`;
+        }
+      } else if (customReq.query?.path) {
+        const queryPath = Array.isArray(customReq.query.path)
+          ? customReq.query.path.join('/')
+          : customReq.query.path;
+        resolvedUrl = `/api/${queryPath}`;
+      }
+    }
+
+    customReq.url = resolvedUrl;
+    const app = getApp();
+    return app(req, res);
+  } catch (err: any) {
+    console.error('[Vercel Serverless Function Crash]', err);
+    if (!res.headersSent) {
+      res.statusCode = 500;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ error: err?.message || 'Internal Server Error' }));
+    }
+  }
+}

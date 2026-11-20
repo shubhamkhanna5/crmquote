@@ -161,6 +161,7 @@ export interface Activity {
 export interface DashboardMetrics {
   totalQuotations: number;
   activeCount: number;
+  uniqueActiveClients?: number;
   wonCount: number;
   lostCount: number;
   dueTodayCount: number;

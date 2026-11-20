@@ -8,9 +8,37 @@ import crypto from "crypto";
 import { createClient } from "@supabase/supabase-js";
 
 // server/normalizer.ts
+function isValidPhone(phone) {
+  if (!phone) return false;
+  const digits = String(phone).replace(/\D/g, "");
+  return digits.length >= 10 && digits.length <= 15;
+}
 function normalizePhone(raw) {
-  const rawStr = String(raw || "").trim();
-  const digits = rawStr.replace(/\D/g, "");
+  let rawStr = String(raw ?? "").trim();
+  if (!rawStr) {
+    return { raw: "", normalized: "", display: "", digitsOnly: "" };
+  }
+  if (/^\d+(\.\d+)?[eE]\+?\d+$/.test(rawStr.replace(/\s+/g, ""))) {
+    const asNum = Number(rawStr.replace(/\s+/g, ""));
+    if (!isNaN(asNum) && isFinite(asNum)) {
+      rawStr = Math.round(asNum).toString();
+    }
+  }
+  const parts = rawStr.split(/[\/,;\n|]|\bor\b/i).map((p) => p.trim()).filter(Boolean);
+  const candidates = parts.length > 1 ? parts : [rawStr];
+  let chosenRaw = rawStr;
+  let digits = "";
+  for (const part of candidates) {
+    const d = part.replace(/\D/g, "");
+    if (d.length >= 10 && d.length <= 15) {
+      chosenRaw = part;
+      digits = d;
+      break;
+    }
+  }
+  if (!digits) {
+    digits = rawStr.replace(/\D/g, "");
+  }
   let normalized = "";
   let digitsOnly = "";
   if (digits.length === 10) {
@@ -22,9 +50,18 @@ function normalizePhone(raw) {
   } else if (digits.length === 12 && digits.startsWith("91")) {
     normalized = `+${digits}`;
     digitsOnly = digits;
-  } else if (digits.length > 0) {
-    normalized = rawStr.startsWith("+") ? `+${digits}` : `+91${digits.slice(-10)}`;
-    digitsOnly = normalized.replace(/\D/g, "");
+  } else if (digits.length >= 10 && digits.length <= 15) {
+    if (chosenRaw.trim().startsWith("+")) {
+      normalized = `+${digits}`;
+      digitsOnly = digits;
+    } else if (digits.startsWith("00") && digits.length >= 12) {
+      normalized = `+${digits.slice(2)}`;
+      digitsOnly = digits.slice(2);
+    } else {
+      const last10 = digits.slice(-10);
+      normalized = `+91${last10}`;
+      digitsOnly = `91${last10}`;
+    }
   } else {
     normalized = "";
     digitsOnly = "";
@@ -44,7 +81,7 @@ function normalizePrice(raw) {
   if (typeof raw === "number") {
     return isNaN(raw) ? 0 : Math.round(raw);
   }
-  const clean = String(raw || "").replace(/[₹,$\s]/g, "").trim();
+  const clean = String(raw || "").replace(/[₹,$\s]/g, "").replace(/^rs\.?/i, "").trim();
   const parsed = parseFloat(clean);
   return isNaN(parsed) ? 0 : Math.round(parsed);
 }
@@ -61,62 +98,135 @@ function formatIndianCurrency(amount) {
   const formattedOther = otherNumbers.replace(/\B(?=(\d{2})+(?!\d))/g, ",");
   return `${isNegative ? "-" : ""}\u20B9${formattedOther},${lastThree}`;
 }
-function normalizeDate(raw) {
-  if (!raw) {
-    return (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
-  }
+function extractNoteFromDateField(raw) {
+  if (!raw) return null;
   const str = String(raw).trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+  if (!str) return null;
+  if (/^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:[T\s].*)?$/.test(str)) return null;
+  if (/^\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}$/.test(str)) return null;
+  if (/^\d{1,2}[\s-/]+(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[\s,-/]+\d{2,4}$/i.test(
+    str
+  ) || /^(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[\s.-]+\d{1,2}(?:st|nd|rd|th)?(?:[\s,-]+\d{2,4})?$/i.test(
+    str
+  )) {
+    return null;
+  }
+  if (/[a-zA-Z]{3,}/.test(str)) {
     return str;
   }
-  const slashParts = str.split("/");
-  if (slashParts.length === 3) {
-    let [m, d, y] = slashParts;
-    if (y.length === 2) y = `20${y}`;
-    const mm = m.padStart(2, "0");
-    const dd = d.padStart(2, "0");
-    const mNum = parseInt(m, 10);
-    const dNum = parseInt(d, 10);
-    if (mNum > 12 && dNum <= 12) {
-      return `${y}-${d.padStart(2, "0")}-${m.padStart(2, "0")}`;
+  return null;
+}
+function normalizeDate(raw) {
+  const parsed = normalizeOptionalDate(raw);
+  if (parsed) return parsed;
+  return (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
+}
+function normalizeOptionalDate(raw) {
+  if (!raw) return null;
+  const str = String(raw).trim();
+  if (!str) return null;
+  if (extractNoteFromDateField(str)) return null;
+  const ymd = str.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
+  if (ymd) {
+    const year = parseInt(ymd[1], 10);
+    const month = parseInt(ymd[2], 10);
+    const day = parseInt(ymd[3], 10);
+    if (year >= 2e3 && year <= 2100 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
     }
-    return `${y}-${mm}-${dd}`;
+  }
+  const dmy = str.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/);
+  if (dmy) {
+    let day = parseInt(dmy[1], 10);
+    let month = parseInt(dmy[2], 10);
+    let year = parseInt(dmy[3], 10);
+    if (year < 100) year += 2e3;
+    if (month > 12 && day <= 12) {
+      const temp = day;
+      day = month;
+      month = temp;
+    }
+    if (year >= 2e3 && year <= 2100 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    }
+  }
+  const monthNames = {
+    jan: 1,
+    feb: 2,
+    mar: 3,
+    apr: 4,
+    may: 5,
+    jun: 6,
+    jul: 7,
+    aug: 8,
+    sep: 9,
+    sept: 9,
+    oct: 10,
+    nov: 11,
+    dec: 12
+  };
+  const dMonY = str.match(/^(\d{1,2})[\s-/]+([a-zA-Z]+)[\s,-/]+(\d{2,4})$/);
+  if (dMonY) {
+    const day = parseInt(dMonY[1], 10);
+    const monKey = dMonY[2].toLowerCase().slice(0, 4);
+    const month = monthNames[monKey] || monthNames[monKey.slice(0, 3)];
+    let year = parseInt(dMonY[3], 10);
+    if (year < 100) year += 2e3;
+    if (month && day >= 1 && day <= 31 && year >= 2e3 && year <= 2100) {
+      return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    }
   }
   const parsed = new Date(str);
   if (!isNaN(parsed.getTime())) {
-    return parsed.toISOString().split("T")[0];
-  }
-  return (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
-}
-function normalizeText(raw) {
-  return String(raw || "").trim();
-}
-function isTrialRecord(name, phone, rawPhone) {
-  if (name) {
-    const lower = name.toLowerCase();
-    if (lower.includes("valued client") || lower.includes("trial") || lower.includes("test client") || lower.trim() === "test") {
-      return true;
+    const year = parsed.getFullYear();
+    if (year >= 2e3 && year <= 2100) {
+      return parsed.toISOString().split("T")[0];
     }
   }
-  const clean = (val) => val ? String(val).replace(/\D/g, "") : "";
-  if (clean(phone).includes("9650081896") || clean(rawPhone).includes("9650081896")) {
+  return null;
+}
+function normalizeClientBaseName(name) {
+  if (!name) return "";
+  return String(name).toLowerCase().replace(/^(mr\.?|mrs\.?|ms\.?|dr\.?|er\.?|ar\.?|shri|col\.?|colonel)\s+/i, "").replace(/\([^)]*\)/g, " ").replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+}
+function phonesMatchOrPrefix(phoneA, phoneB) {
+  const dA = String(phoneA || "").replace(/\D/g, "");
+  const dB = String(phoneB || "").replace(/\D/g, "");
+  if (!dA || !dB) return false;
+  const cleanA = dA.length === 12 && dA.startsWith("91") ? dA.slice(2) : dA.length === 11 && dA.startsWith("0") ? dA.slice(1) : dA;
+  const cleanB = dB.length === 12 && dB.startsWith("91") ? dB.slice(2) : dB.length === 11 && dB.startsWith("0") ? dB.slice(1) : dB;
+  if (cleanA === cleanB) return true;
+  if (cleanA.length >= 3 && cleanB.length >= 3) {
+    if (cleanA.startsWith(cleanB) || cleanB.startsWith(cleanA)) return true;
+    if (cleanA.length >= 8 && cleanB.length >= 8 && cleanA.slice(-8) === cleanB.slice(-8)) return true;
+  }
+  return false;
+}
+function isTrialRecord(clientName, phone, rawPhone) {
+  const nameLower = String(clientName || "").trim().toLowerCase();
+  const phoneDigits = String(phone || "").replace(/\D/g, "");
+  const rawDigits = String(rawPhone || "").replace(/\D/g, "");
+  if (nameLower === "valued client" || nameLower.includes("valued client")) {
+    return true;
+  }
+  if (phoneDigits.includes("9650081896") || rawDigits.includes("9650081896")) {
     return true;
   }
   return false;
 }
-function calculateQuotationAgeDays(quotationDateStr) {
-  try {
-    const qDate = new Date(quotationDateStr);
-    const today = /* @__PURE__ */ new Date();
-    qDate.setHours(0, 0, 0, 0);
-    today.setHours(0, 0, 0, 0);
-    const diffTime = today.getTime() - qDate.getTime();
-    const diffDays = Math.floor(diffTime / (1e3 * 60 * 60 * 24));
-    return diffDays >= 0 ? diffDays : 0;
-  } catch {
-    return 0;
-  }
+function normalizeText(raw) {
+  if (raw === null || raw === void 0) return "";
+  return String(raw).replace(/\s+/g, " ").trim();
 }
+function computeAgeDays(dateStr) {
+  if (!dateStr) return 0;
+  const parsed = new Date(dateStr);
+  if (isNaN(parsed.getTime())) return 0;
+  const now = /* @__PURE__ */ new Date();
+  const diffMs = now.getTime() - parsed.getTime();
+  return Math.max(0, Math.floor(diffMs / (1e3 * 60 * 60 * 24)));
+}
+var calculateQuotationAgeDays = computeAgeDays;
 
 // server/db.ts
 var DATA_DIR = process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME ? path.join("/tmp", ".data") : path.join(process.cwd(), ".data");
@@ -128,6 +238,7 @@ var Database = class {
     this.isSupabaseConnected = false;
     this.store = this.loadStore();
     this.initSupabase();
+    this.sanitizeAndDeduplicateStore(DEFAULT_WORKSPACE_ID);
   }
   loadStore() {
     try {
@@ -151,6 +262,52 @@ var Database = class {
           store.clients = (store.clients || []).filter((c) => !trialClientIds.has(c.id));
           storeNeedsSave = true;
         }
+        for (const q of store.quotations || []) {
+          const s = (q.source_status || "").toUpperCase();
+          if (s === "WON" && q.app_status !== "Won") {
+            q.app_status = "Won";
+            storeNeedsSave = true;
+          } else if (s === "LOST" && q.app_status !== "Lost") {
+            q.app_status = "Lost";
+            storeNeedsSave = true;
+          } else if ((s === "CANCELLED" || s === "CANCEL") && q.app_status !== "Cancelled") {
+            q.app_status = "Cancelled";
+            storeNeedsSave = true;
+          }
+        }
+        if (store.quotations && store.quotations.length > 0) {
+          const kept = [];
+          const droppedIds = /* @__PURE__ */ new Set();
+          for (const q of store.quotations) {
+            const base = normalizeClientBaseName(q.client_name);
+            const dupIdx = kept.findIndex((k) => {
+              if (k.id === q.id) return false;
+              if (normalizeClientBaseName(k.client_name) !== base) return false;
+              if (phonesMatchOrPrefix(q.contact_number_raw || q.contact_number, k.contact_number_raw || k.contact_number)) return true;
+              if (q.quotation_date && k.quotation_date === q.quotation_date && q.quotation_price > 0 && k.quotation_price === q.quotation_price) return true;
+              return false;
+            });
+            if (dupIdx !== -1) {
+              const existing = kept[dupIdx];
+              const p1Len = (q.contact_number_raw || q.contact_number || "").replace(/\D/g, "").length;
+              const p2Len = (existing.contact_number_raw || existing.contact_number || "").replace(/\D/g, "").length;
+              if (p1Len > p2Len) {
+                droppedIds.add(existing.id);
+                kept[dupIdx] = q;
+              } else {
+                droppedIds.add(q.id);
+              }
+            } else {
+              kept.push(q);
+            }
+          }
+          if (droppedIds.size > 0) {
+            store.quotations = kept;
+            store.followups = (store.followups || []).filter((f) => !droppedIds.has(f.quotation_id));
+            store.activities = (store.activities || []).filter((a) => !a.quotation_id || !droppedIds.has(a.quotation_id));
+            storeNeedsSave = true;
+          }
+        }
         if (store.followups && store.followups.length > 0) {
           const initialFollowupLen = store.followups.length;
           const completedByQuote = /* @__PURE__ */ new Map();
@@ -172,6 +329,43 @@ var Database = class {
           });
           if (store.followups.length !== initialFollowupLen) {
             storeNeedsSave = true;
+          }
+          const PLACEHOLDER_NOTE_SET = /* @__PURE__ */ new Set([
+            "initial follow-up for imported quotation",
+            "initial follow-up to discuss quote and pool specifications",
+            "initial follow-up",
+            "batch scheduled follow-up",
+            "follow-up date from google sheet",
+            "day 3 follow-up",
+            "quick scheduled call",
+            "quick scheduled whatsapp",
+            "quick scheduled email",
+            "quick scheduled visit",
+            "quick scheduled follow-up",
+            "routine follow-up call",
+            "routine follow-up",
+            "scheduled follow-up",
+            "follow-up",
+            "followup",
+            "none",
+            "n/a",
+            "null",
+            "undefined",
+            "-",
+            "--",
+            "no notes",
+            "action taken"
+          ]);
+          const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+          for (const f of store.followups) {
+            if (f.notes) {
+              const trimmed = f.notes.trim();
+              const lower = trimmed.toLowerCase();
+              if (PLACEHOLDER_NOTE_SET.has(lower) || UUID_REGEX.test(trimmed) || lower.startsWith("quick scheduled") || lower.startsWith("batch scheduled") || lower.startsWith("initial follow-up for") || lower.startsWith("initial follow up for")) {
+                f.notes = null;
+                storeNeedsSave = true;
+              }
+            }
           }
         }
         if (storeNeedsSave) {
@@ -294,12 +488,15 @@ var Database = class {
         created_at: q.created_at,
         updated_at: q.updated_at
       };
-      let payload = clean;
+      const extended = {
+        ...clean,
+        source_last_seen_at: q.source_last_seen_at || q.source_updated_at || q.updated_at
+      };
       if (q.location) {
-        payload = { ...clean, location: q.location };
+        extended.location = q.location;
       }
-      let { error } = await this.supabase.from("quotations").upsert(payload, { onConflict: "id" });
-      if (error && (error.code === "PGRST204" || error.message?.includes("location") || error.message?.includes("schema cache"))) {
+      let { error } = await this.supabase.from("quotations").upsert(extended, { onConflict: "id" });
+      if (error && (error.code === "PGRST204" || error.message?.includes("location") || error.message?.includes("source_last_seen_at") || error.message?.includes("schema cache"))) {
         const retryRes = await this.supabase.from("quotations").upsert(clean, { onConflict: "id" });
         error = retryRes.error;
       }
@@ -386,6 +583,7 @@ var Database = class {
   async syncActivityToSupabase(a) {
     if (!this.supabase || !this.isSupabaseConnected) return;
     try {
+      await this.ensureWorkspaceInSupabase(a.workspace_id);
       const clean = {
         id: a.id,
         workspace_id: a.workspace_id,
@@ -447,6 +645,7 @@ var Database = class {
         priority: q.priority || "normal",
         app_status: q.app_status || "New",
         source_present: q.source_present ?? true,
+        source_last_seen_at: q.source_last_seen_at || q.source_updated_at || q.updated_at,
         source_updated_at: q.source_updated_at || q.updated_at,
         archived_at: q.archived_at || null,
         internal_notes: q.internal_notes || null,
@@ -455,9 +654,9 @@ var Database = class {
       }));
       if (quotations.length > 0) {
         let { error: qErr } = await this.supabase.from("quotations").upsert(quotations, { onConflict: "id" });
-        if (qErr && (qErr.code === "PGRST204" || qErr.message?.includes("location"))) {
-          const quotationsWithoutLoc = quotations.map(({ location: _loc, ...rest }) => rest);
-          const retryRes = await this.supabase.from("quotations").upsert(quotationsWithoutLoc, { onConflict: "id" });
+        if (qErr && (qErr.code === "PGRST204" || qErr.message?.includes("location") || qErr.message?.includes("source_last_seen_at"))) {
+          const quotationsClean = quotations.map(({ location: _loc, source_last_seen_at: _ls, ...rest }) => rest);
+          const retryRes = await this.supabase.from("quotations").upsert(quotationsClean, { onConflict: "id" });
           qErr = retryRes.error;
         }
         if (qErr) {
@@ -485,7 +684,22 @@ var Database = class {
           console.warn("[Supabase Sync All Followups Warning]", fErr.message || fErr);
         }
       }
-      console.log(`[Supabase] Complete sync to Supabase finished: ${quotations.length} quotes, ${clients.length} clients, ${followups.length} followups.`);
+      const activities = this.store.activities.filter((a) => a.workspace_id === workspaceId && (!a.quotation_id || validQuoteIds.has(a.quotation_id))).map((a) => ({
+        id: a.id,
+        workspace_id: a.workspace_id,
+        quotation_id: a.quotation_id || null,
+        activity_type: a.activity_type,
+        description: a.description,
+        metadata: a.metadata || null,
+        created_at: a.created_at
+      }));
+      if (activities.length > 0) {
+        const { error: aErr } = await this.supabase.from("activities").upsert(activities, { onConflict: "id" });
+        if (aErr) {
+          console.warn("[Supabase Sync All Activities Warning]", aErr.message || aErr);
+        }
+      }
+      console.log(`[Supabase] Complete sync finished: ${quotations.length} quotes, ${clients.length} clients, ${followups.length} followups, ${activities.length} activities.`);
     } catch (err) {
       console.warn("[Supabase Sync All Warning]", err?.message || err);
     }
@@ -502,26 +716,82 @@ var Database = class {
         this.supabase.from("activities").select("*").eq("workspace_id", workspaceId)
       ]);
       if (qRes.data && qRes.data.length > 0) {
-        const cleanQuotes = qRes.data.filter(
+        const remoteQuotes = qRes.data.filter(
           (q) => !isTrialRecord(q.client_name, q.contact_number, q.contact_number_raw)
         );
-        const cleanQuoteIds = new Set(cleanQuotes.map((q) => q.id));
-        const cleanClients = (cRes.data || []).filter(
+        const localQuoteMap = new Map(this.store.quotations.map((q) => [q.id, q]));
+        const mergedQuoteMap = /* @__PURE__ */ new Map();
+        for (const rq of remoteQuotes) {
+          const lq = localQuoteMap.get(rq.id);
+          if (lq && (lq.updated_at || "") > (rq.updated_at || "")) {
+            mergedQuoteMap.set(rq.id, {
+              ...rq,
+              ...lq,
+              source_last_seen_at: lq.source_last_seen_at || rq.source_last_seen_at || rq.source_updated_at || rq.updated_at
+            });
+          } else {
+            mergedQuoteMap.set(rq.id, {
+              ...rq,
+              source_last_seen_at: rq.source_last_seen_at || lq?.source_last_seen_at || rq.source_updated_at || rq.updated_at
+            });
+          }
+        }
+        for (const lq of this.store.quotations) {
+          if (lq.workspace_id === workspaceId && !mergedQuoteMap.has(lq.id) && !isTrialRecord(lq.client_name, lq.contact_number, lq.contact_number_raw)) {
+            mergedQuoteMap.set(lq.id, lq);
+          }
+        }
+        const mergedQuotes = Array.from(mergedQuoteMap.values());
+        const validQuoteIds = new Set(mergedQuotes.map((q) => q.id));
+        const remoteClients = (cRes.data || []).filter(
           (c) => !isTrialRecord(c.name, c.phone, c.contact_number_raw)
         );
-        const cleanFollowups = (fRes.data || []).filter(
-          (f) => cleanQuoteIds.has(f.quotation_id)
-        );
-        const cleanActivities = aRes.data || [];
-        this.store.quotations = cleanQuotes;
-        this.store.clients = cleanClients;
-        this.store.followups = cleanFollowups;
-        this.store.activities = cleanActivities;
+        const clientMap = /* @__PURE__ */ new Map();
+        for (const rc of remoteClients) clientMap.set(rc.id, rc);
+        for (const lc of this.store.clients) {
+          if (lc.workspace_id !== workspaceId) continue;
+          const existing = clientMap.get(lc.id);
+          if (!existing || (lc.updated_at || "") > (existing.updated_at || "")) {
+            clientMap.set(lc.id, lc);
+          }
+        }
+        const remoteFollowups = (fRes.data || []).filter((f) => validQuoteIds.has(f.quotation_id));
+        const followupMap = /* @__PURE__ */ new Map();
+        for (const rf of remoteFollowups) followupMap.set(rf.id, rf);
+        for (const lf of this.store.followups) {
+          if (lf.workspace_id !== workspaceId || !validQuoteIds.has(lf.quotation_id)) continue;
+          const existing = followupMap.get(lf.id);
+          if (!existing || (lf.updated_at || "") > (existing.updated_at || "")) {
+            followupMap.set(lf.id, lf);
+          }
+        }
+        const remoteActivities = aRes.data || [];
+        const activityMap = /* @__PURE__ */ new Map();
+        for (const ra of remoteActivities) activityMap.set(ra.id, ra);
+        const unsyncedLocalActivities = [];
+        for (const la of this.store.activities) {
+          if (la.workspace_id !== workspaceId) continue;
+          if (!activityMap.has(la.id)) {
+            activityMap.set(la.id, la);
+            unsyncedLocalActivities.push(la);
+          }
+        }
+        this.store.quotations = mergedQuotes;
+        this.store.clients = Array.from(clientMap.values());
+        this.store.followups = Array.from(followupMap.values());
+        this.store.activities = Array.from(activityMap.values());
+        this.sanitizeAndDeduplicateStore(workspaceId);
         this.saveStore();
-        console.log(`[Supabase] Successfully hydrated ${cleanQuotes.length} quotations, ${cleanClients.length} clients, ${cleanFollowups.length} followups from Supabase.`);
+        if (unsyncedLocalActivities.length > 0) {
+          for (const act of unsyncedLocalActivities) {
+            this.syncActivityToSupabase(act);
+          }
+        }
+        console.log(`[Supabase] Hydrated & merged ${this.store.quotations.length} quotations, ${this.store.clients.length} clients, ${this.store.followups.length} followups, ${this.store.activities.length} activities.`);
         return true;
       } else if (this.store.quotations.length > 0) {
         console.log("[Supabase] Supabase empty; migrating local store to Supabase...");
+        this.sanitizeAndDeduplicateStore(workspaceId);
         await this.syncAllToSupabase(workspaceId);
         return true;
       }
@@ -529,6 +799,309 @@ var Database = class {
       console.warn("[Supabase Hydration Warning]", err?.message || err);
     }
     return false;
+  }
+  /**
+   * Derives the appropriate CRM pipeline stage progression from a logged follow-up outcome.
+   */
+  deriveStageFromOutcome(currentStatus, outcome) {
+    if (!outcome) return currentStatus;
+    if (outcome === "Not interested") return "Lost";
+    if (currentStatus === "Won") return "Won";
+    switch (outcome) {
+      case "Interested":
+      case "Meeting fixed":
+      case "Asked for revision":
+      case "Asked for better price":
+      case "Sent quotation/specs":
+        return "In Discussion";
+      case "Waiting for decision":
+      case "Call back later":
+      case "Decision maker not available":
+        return currentStatus === "In Discussion" ? "In Discussion" : "Waiting for Client";
+      case "Spoke to client":
+      case "No answer":
+      case "Other":
+        return currentStatus === "New" ? "Active" : currentStatus;
+      default:
+        return currentStatus === "New" ? "Active" : currentStatus;
+    }
+  }
+  /**
+   * Non-destructively deduplicates duplicate quotes & clients (e.g. Inscape Eco Village x6,
+   * Raj Palace x4, Harshit Raju x4, Pravin Patel x4), repairs truncated phone numbers,
+   * backfills source_last_seen_at, progresses stages for engaged leads, and scores flat temperatures.
+   */
+  sanitizeAndDeduplicateStore(workspaceId = DEFAULT_WORKSPACE_ID) {
+    let changed = false;
+    let mergedQuotes = 0;
+    let mergedClients = 0;
+    let repairedPhones = 0;
+    const bestPhoneByBaseName = /* @__PURE__ */ new Map();
+    for (const q of this.store.quotations) {
+      if (q.workspace_id !== workspaceId) continue;
+      const base = normalizeClientBaseName(q.client_name);
+      if (!base) continue;
+      const p = normalizePhone(q.contact_number || q.contact_number_raw);
+      if (isValidPhone(p.normalized)) {
+        bestPhoneByBaseName.set(base, { display: p.display || p.normalized, raw: p.raw });
+      }
+    }
+    for (const c of this.store.clients) {
+      if (c.workspace_id !== workspaceId) continue;
+      const base = normalizeClientBaseName(c.name);
+      if (!base || bestPhoneByBaseName.has(base)) continue;
+      const p = normalizePhone(c.phone || c.contact_number_raw);
+      if (isValidPhone(p.normalized)) {
+        bestPhoneByBaseName.set(base, { display: p.display || p.normalized, raw: p.raw });
+      }
+    }
+    const wsQuotes = this.store.quotations.filter((q) => q.workspace_id === workspaceId);
+    const otherQuotes = this.store.quotations.filter((q) => q.workspace_id !== workspaceId);
+    const scoreQuotation = (q) => {
+      let score = 0;
+      if (isValidPhone(q.contact_number)) score += 1e3;
+      if (q.app_status && q.app_status !== "New") score += 500;
+      const actCount = this.store.activities.filter((a) => a.quotation_id === q.id).length;
+      const compCount = this.store.followups.filter((f) => f.quotation_id === q.id && f.status === "Completed").length;
+      score += actCount * 50 + compCount * 100;
+      if (q.internal_notes && q.internal_notes.trim()) score += 20;
+      if (q.location) score += 10;
+      return score;
+    };
+    const keptQuotes = [];
+    const duplicateToWinnerId = /* @__PURE__ */ new Map();
+    for (const q of wsQuotes) {
+      if (isTrialRecord(q.client_name, q.contact_number, q.contact_number_raw)) continue;
+      const base = normalizeClientBaseName(q.client_name);
+      const dupIdx = keptQuotes.findIndex((k) => {
+        if (k.archived_at !== q.archived_at) return false;
+        const kBase = normalizeClientBaseName(k.client_name);
+        if (!base || kBase !== base) return false;
+        if (q.quotation_date === k.quotation_date && (q.quotation_price || 0) === (k.quotation_price || 0)) {
+          return true;
+        }
+        if ((q.quotation_price || 0) === (k.quotation_price || 0) && phonesMatchOrPrefix(q.contact_number_raw || q.contact_number, k.contact_number_raw || k.contact_number)) {
+          return true;
+        }
+        return false;
+      });
+      if (dupIdx !== -1) {
+        const existing = keptQuotes[dupIdx];
+        const qScore = scoreQuotation(q);
+        const exScore = scoreQuotation(existing);
+        let winner = existing;
+        let loser = q;
+        if (qScore > exScore) {
+          winner = q;
+          loser = existing;
+          keptQuotes[dupIdx] = winner;
+        }
+        if (!isValidPhone(winner.contact_number) && isValidPhone(loser.contact_number)) {
+          winner.contact_number = loser.contact_number;
+          winner.contact_number_raw = loser.contact_number_raw;
+        }
+        if (!winner.location && loser.location) winner.location = loser.location;
+        if (loser.internal_notes && (!winner.internal_notes || !winner.internal_notes.includes(loser.internal_notes))) {
+          winner.internal_notes = winner.internal_notes ? `${winner.internal_notes}
+${loser.internal_notes}` : loser.internal_notes;
+        }
+        duplicateToWinnerId.set(loser.id, winner.id);
+        mergedQuotes++;
+        changed = true;
+      } else {
+        keptQuotes.push(q);
+      }
+    }
+    if (duplicateToWinnerId.size > 0) {
+      const resolveWinner = (id) => {
+        let cur = id;
+        const visited = /* @__PURE__ */ new Set();
+        while (duplicateToWinnerId.has(cur) && !visited.has(cur)) {
+          visited.add(cur);
+          cur = duplicateToWinnerId.get(cur);
+        }
+        return cur;
+      };
+      for (const f of this.store.followups) {
+        if (duplicateToWinnerId.has(f.quotation_id)) {
+          f.quotation_id = resolveWinner(f.quotation_id);
+          this.syncFollowUpToSupabase(f);
+        }
+      }
+      for (const a of this.store.activities) {
+        if (a.quotation_id && duplicateToWinnerId.has(a.quotation_id)) {
+          a.quotation_id = resolveWinner(a.quotation_id);
+          this.syncActivityToSupabase(a);
+        }
+      }
+      for (const loserId of duplicateToWinnerId.keys()) {
+        this.deleteQuotationFromSupabase(loserId);
+      }
+      this.store.quotations = [...otherQuotes, ...keptQuotes];
+    }
+    for (const q of this.store.quotations) {
+      if (q.workspace_id !== workspaceId) continue;
+      const base = normalizeClientBaseName(q.client_name);
+      if (!isValidPhone(q.contact_number)) {
+        const best = base ? bestPhoneByBaseName.get(base) : void 0;
+        if (best) {
+          q.contact_number = best.display;
+          q.contact_number_raw = best.raw;
+          repairedPhones++;
+          changed = true;
+        } else if (q.contact_number && q.contact_number.trim() !== "") {
+          q.contact_number = "";
+          repairedPhones++;
+          changed = true;
+        }
+      }
+      if (!q.source_last_seen_at) {
+        q.source_last_seen_at = q.source_updated_at || q.updated_at || q.created_at;
+        changed = true;
+      }
+    }
+    const wsClients = this.store.clients.filter((c) => c.workspace_id === workspaceId);
+    const otherClients = this.store.clients.filter((c) => c.workspace_id !== workspaceId);
+    const keptClients = [];
+    const dupClientMap = /* @__PURE__ */ new Map();
+    for (const c of wsClients) {
+      if (isTrialRecord(c.name, c.phone, c.contact_number_raw)) continue;
+      const base = normalizeClientBaseName(c.name);
+      if (!isValidPhone(c.phone)) {
+        const best = base ? bestPhoneByBaseName.get(base) : void 0;
+        if (best) {
+          c.phone = best.display;
+          c.contact_number_raw = best.raw;
+          changed = true;
+        } else if (c.phone && c.phone.trim() !== "") {
+          c.phone = "";
+          changed = true;
+        }
+      }
+      const existingIdx = keptClients.findIndex((k) => {
+        const kBase = normalizeClientBaseName(k.name);
+        if (base && kBase && base === kBase) return true;
+        if (isValidPhone(c.phone) && isValidPhone(k.phone) && phonesMatchOrPrefix(c.phone, k.phone)) {
+          return true;
+        }
+        return false;
+      });
+      if (existingIdx !== -1) {
+        const existing = keptClients[existingIdx];
+        if (!isValidPhone(existing.phone) && isValidPhone(c.phone)) {
+          existing.phone = c.phone;
+          existing.contact_number_raw = c.contact_number_raw;
+        }
+        if (!existing.location && c.location) existing.location = c.location;
+        if (c.notes && (!existing.notes || !existing.notes.includes(c.notes))) {
+          existing.notes = existing.notes ? `${existing.notes}
+${c.notes}` : c.notes;
+        }
+        dupClientMap.set(c.id, existing.id);
+        mergedClients++;
+        changed = true;
+      } else {
+        keptClients.push(c);
+      }
+    }
+    if (dupClientMap.size > 0) {
+      for (const q of this.store.quotations) {
+        if (q.workspace_id === workspaceId && q.client_id && dupClientMap.has(q.client_id)) {
+          q.client_id = dupClientMap.get(q.client_id);
+        }
+      }
+      this.store.clients = [...otherClients, ...keptClients];
+    }
+    const validClientIds = new Set(this.store.clients.map((c) => c.id));
+    for (const q of this.store.quotations) {
+      if (q.workspace_id !== workspaceId) continue;
+      if (!q.client_id || !validClientIds.has(q.client_id)) {
+        const base = normalizeClientBaseName(q.client_name);
+        const matched = this.store.clients.find(
+          (c) => c.workspace_id === workspaceId && normalizeClientBaseName(c.name) === base
+        );
+        if (matched) {
+          q.client_id = matched.id;
+          changed = true;
+        }
+      }
+    }
+    const manuallyTempChangedIds = new Set(
+      this.store.activities.filter((a) => a.activity_type === "temperature_changed" && a.quotation_id).map((a) => a.quotation_id)
+    );
+    const manuallyStageChangedIds = new Set(
+      this.store.activities.filter((a) => a.activity_type === "status_changed" && a.quotation_id).map((a) => a.quotation_id)
+    );
+    const activeWsQuotes = this.store.quotations.filter((q) => q.workspace_id === workspaceId && !q.archived_at);
+    const openWsQuotes = activeWsQuotes.filter((q) => !["Won", "Lost", "Cancelled"].includes(q.app_status));
+    const warmCount = openWsQuotes.filter((q) => q.temperature === "warm").length;
+    const coldCount = openWsQuotes.filter((q) => q.temperature === "cold").length;
+    const hotCount = openWsQuotes.filter((q) => q.temperature === "hot").length;
+    const needsTempScoring = openWsQuotes.length > 10 && (warmCount / openWsQuotes.length > 0.85 || hotCount === 0 && coldCount / openWsQuotes.length > 0.75);
+    const todayStr = (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
+    const todayMs = (/* @__PURE__ */ new Date(`${todayStr}T00:00:00Z`)).getTime();
+    for (const q of activeWsQuotes) {
+      if (q.sender_name && /^[a-z]/.test(q.sender_name.trim())) {
+        const normalizedSender = q.sender_name.trim().split(/\s+/).map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
+        if (normalizedSender !== q.sender_name) {
+          q.sender_name = normalizedSender;
+          changed = true;
+        }
+      }
+      const qFollowups = this.store.followups.filter((f) => f.quotation_id === q.id);
+      const completed = qFollowups.filter((f) => f.status === "Completed").sort((a, b) => (b.completed_at || b.updated_at || "").localeCompare(a.completed_at || a.updated_at || ""));
+      const activeF = qFollowups.find(
+        (f) => f.status === "Scheduled" || f.status === "Due" || f.status === "Overdue"
+      );
+      let activeFDeltaDays = null;
+      if (activeF && /^\d{4}-\d{2}-\d{2}$/.test(activeF.scheduled_date)) {
+        const schedMs = (/* @__PURE__ */ new Date(`${activeF.scheduled_date}T00:00:00Z`)).getTime();
+        activeFDeltaDays = Math.round((schedMs - todayMs) / (1e3 * 60 * 60 * 24));
+      }
+      const ageDays = calculateQuotationAgeDays(q.quotation_date);
+      if (q.app_status === "New" && !manuallyStageChangedIds.has(q.id)) {
+        let nextStage = "New";
+        if (completed.length > 0) {
+          nextStage = this.deriveStageFromOutcome("New", completed[0].outcome);
+        } else if (q.internal_notes && /spoke|called|client|discuss|meeting|visit|confirmed/i.test(q.internal_notes)) {
+          nextStage = "In Discussion";
+        } else if (activeF && activeFDeltaDays !== null && activeFDeltaDays >= 0) {
+          nextStage = "Active";
+        } else if (activeF && activeFDeltaDays !== null && activeFDeltaDays < -30) {
+          nextStage = "Waiting for Client";
+        } else if (activeF && activeFDeltaDays !== null && activeFDeltaDays < 0) {
+          nextStage = "Active";
+        } else if (ageDays > 21) {
+          nextStage = "Waiting for Client";
+        }
+        if (nextStage !== q.app_status) {
+          q.app_status = nextStage;
+          changed = true;
+        }
+      }
+      if (needsTempScoring && !manuallyTempChangedIds.has(q.id)) {
+        const latestOutcome = completed[0]?.outcome;
+        let derived = q.temperature;
+        if (q.app_status === "Lost" || q.app_status === "Cancelled" || latestOutcome === "Not interested") {
+          derived = "cold";
+        } else if (q.app_status === "Won" || q.app_status === "In Discussion" || latestOutcome === "Interested" || latestOutcome === "Meeting fixed" || latestOutcome === "Asked for revision" || latestOutcome === "Asked for better price" || activeFDeltaDays !== null && activeFDeltaDays >= 0 && activeFDeltaDays <= 21 || ageDays <= 21 && (q.quotation_price || 0) >= 1e6 || ageDays <= 10) {
+          derived = "hot";
+        } else if (ageDays <= 45 || activeFDeltaDays !== null && activeFDeltaDays >= -30 || ageDays <= 65 && (q.quotation_price || 0) >= 12e5) {
+          derived = "warm";
+        } else {
+          derived = "cold";
+        }
+        if (derived !== q.temperature) {
+          q.temperature = derived;
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      this.cleanUpDuplicateFollowUps(workspaceId);
+      this.saveStore();
+    }
+    return { mergedQuotes, mergedClients, repairedPhones };
   }
   // --- Settings ---
   getSettings(workspaceId = DEFAULT_WORKSPACE_ID) {
@@ -603,30 +1176,33 @@ var Database = class {
     };
   }
   findClientByPhoneOrName(phone, name, workspaceId = DEFAULT_WORKSPACE_ID) {
-    if (phone) {
+    if (isValidPhone(phone)) {
       const matchPhone = this.store.clients.find(
-        (c) => c.workspace_id === workspaceId && c.phone === phone
+        (c) => c.workspace_id === workspaceId && isValidPhone(c.phone) && phonesMatchOrPrefix(c.phone, phone)
       );
       if (matchPhone) return matchPhone;
     }
     if (name) {
-      const cleanName = name.trim().toLowerCase();
-      const matchName = this.store.clients.find(
-        (c) => c.workspace_id === workspaceId && c.name.trim().toLowerCase() === cleanName
-      );
-      if (matchName) return matchName;
+      const baseName = normalizeClientBaseName(name);
+      if (baseName) {
+        const matchName = this.store.clients.find(
+          (c) => c.workspace_id === workspaceId && normalizeClientBaseName(c.name) === baseName
+        );
+        if (matchName) return matchName;
+      }
     }
     return null;
   }
   upsertClient(clientData, workspaceId = DEFAULT_WORKSPACE_ID) {
     let client = this.findClientByPhoneOrName(clientData.phone, clientData.name, workspaceId);
     const now = (/* @__PURE__ */ new Date()).toISOString();
+    const safePhone = isValidPhone(clientData.phone) ? clientData.phone : "";
     if (!client) {
       client = {
         id: crypto.randomUUID(),
         workspace_id: workspaceId,
         name: clientData.name,
-        phone: clientData.phone,
+        phone: safePhone,
         contact_number_raw: clientData.contact_number_raw,
         location: clientData.location || null,
         notes: clientData.notes || null,
@@ -635,8 +1211,8 @@ var Database = class {
       };
       this.store.clients.push(client);
     } else {
-      if (!client.phone && clientData.phone) {
-        client.phone = clientData.phone;
+      if (!isValidPhone(client.phone) && safePhone) {
+        client.phone = safePhone;
       }
       if (clientData.contact_number_raw && !client.contact_number_raw) {
         client.contact_number_raw = clientData.contact_number_raw;
@@ -817,7 +1393,7 @@ var Database = class {
           scheduled_date: quoteData.initial_followup.scheduled_date,
           scheduled_time: quoteData.initial_followup.scheduled_time || "10:30",
           type: quoteData.initial_followup.type || "Call",
-          notes: quoteData.initial_followup.notes || "Initial follow-up scheduled with quote creation"
+          notes: quoteData.initial_followup.notes ? quoteData.initial_followup.notes.trim() : null
         },
         workspaceId
       );
@@ -842,6 +1418,19 @@ var Database = class {
     for (const [key, value] of Object.entries(sheetFields)) {
       if (quote[key] !== value) {
         quote[key] = value;
+        changed = true;
+      }
+    }
+    if (sheetFields.source_status) {
+      const s = sheetFields.source_status.toUpperCase();
+      if (s === "WON" && quote.app_status !== "Won") {
+        quote.app_status = "Won";
+        changed = true;
+      } else if (s === "LOST" && quote.app_status !== "Lost") {
+        quote.app_status = "Lost";
+        changed = true;
+      } else if ((s === "CANCELLED" || s === "CANCEL") && quote.app_status !== "Cancelled") {
+        quote.app_status = "Cancelled";
         changed = true;
       }
     }
@@ -957,7 +1546,7 @@ var Database = class {
   // --- Follow-ups ---
   cleanUpDuplicateFollowUps(workspaceId = DEFAULT_WORKSPACE_ID) {
     const today = (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
-    const quoteMap = new Map();
+    const quoteMap = /* @__PURE__ */ new Map();
     for (const f of this.store.followups) {
       if (f.workspace_id !== workspaceId) continue;
       if (["Scheduled", "Due", "Overdue"].includes(f.status)) {
@@ -967,20 +1556,13 @@ var Database = class {
         quoteMap.get(f.quotation_id).push(f);
       }
     }
-
     let cleaned = false;
     for (const [quoteId, fList] of quoteMap.entries()) {
       const quote = this.store.quotations.find((q) => q.id === quoteId);
-      if (
-        !quote ||
-        quote.archived_at ||
-        quote.app_status === "Won" ||
-        quote.app_status === "Lost" ||
-        quote.app_status === "Cancelled"
-      ) {
+      if (!quote || quote.archived_at || quote.app_status === "Won" || quote.app_status === "Lost" || quote.app_status === "Cancelled") {
         for (const f of fList) {
           f.status = "Completed";
-          f.outcome = quote?.app_status === "Won" ? "Order finalized / Advance received" : "Not interested";
+          f.outcome = quote?.app_status === "Won" ? "Interested" : "Not interested";
           f.completed_at = f.completed_at || (/* @__PURE__ */ new Date()).toISOString();
           f.updated_at = (/* @__PURE__ */ new Date()).toISOString();
           this.syncFollowUpToSupabase(f);
@@ -988,7 +1570,6 @@ var Database = class {
         }
         continue;
       }
-
       if (fList.length > 1) {
         fList.sort((a, b) => {
           const aFuture = a.scheduled_date > today ? 1 : 0;
@@ -996,11 +1577,11 @@ var Database = class {
           if (aFuture !== bFuture) return bFuture - aFuture;
           return (b.updated_at || b.created_at || "").localeCompare(a.updated_at || a.created_at || "");
         });
-
         for (let i = 1; i < fList.length; i++) {
           const oldF = fList[i];
-          oldF.status = "Completed";
-          oldF.outcome = "Rescheduled";
+          oldF.status = "Rescheduled";
+          oldF.outcome = "Other";
+          oldF.notes = oldF.notes ? `${oldF.notes} (Superseded by newer schedule)` : "Superseded by newer schedule";
           oldF.completed_at = oldF.completed_at || (/* @__PURE__ */ new Date()).toISOString();
           oldF.updated_at = (/* @__PURE__ */ new Date()).toISOString();
           this.syncFollowUpToSupabase(oldF);
@@ -1008,12 +1589,10 @@ var Database = class {
         }
       }
     }
-
     if (cleaned) {
       this.saveStore();
     }
   }
-
   getFollowUps(workspaceId = DEFAULT_WORKSPACE_ID) {
     this.cleanUpDuplicateFollowUps(workspaceId);
     const today = (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
@@ -1064,7 +1643,7 @@ var Database = class {
       return [];
     }
     const today = (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
-    return this.store.followups.filter((f) => f.workspace_id === workspaceId && f.quotation_id === quotationId).sort((a, b) => b.scheduled_date.localeCompare(a.scheduled_date)).map((f) => {
+    return this.store.followups.filter((f) => f.workspace_id === workspaceId && f.quotation_id === quotationId).map((f) => {
       let status = f.status;
       if (["Scheduled", "Due", "Overdue"].includes(status)) {
         if (f.scheduled_date < today) status = "Overdue";
@@ -1073,6 +1652,12 @@ var Database = class {
       }
       const calendarEvent = this.getCalendarEventByFollowUpId(f.id, workspaceId);
       return { ...f, status, calendar_event: calendarEvent };
+    }).sort((a, b) => {
+      const aActive = ["Scheduled", "Due", "Overdue"].includes(a.status);
+      const bActive = ["Scheduled", "Due", "Overdue"].includes(b.status);
+      if (aActive && !bActive) return -1;
+      if (!aActive && bActive) return 1;
+      return (a.scheduled_date + (a.scheduled_time || "")).localeCompare(b.scheduled_date + (b.scheduled_time || ""));
     });
   }
   createFollowUp(data, workspaceId = DEFAULT_WORKSPACE_ID) {
@@ -1082,6 +1667,13 @@ var Database = class {
     let status = "Scheduled";
     if (scheduledDate < today) status = "Overdue";
     else if (scheduledDate === today) status = "Due";
+    let cleanNotes = data.notes ? data.notes.trim() : null;
+    if (cleanNotes) {
+      const lower = cleanNotes.toLowerCase();
+      if (lower === "initial follow-up for imported quotation" || lower === "initial follow-up to discuss quote and pool specifications" || lower === "initial follow-up" || lower === "batch scheduled follow-up" || lower === "follow-up date from google sheet" || lower === "day 3 follow-up" || lower === "routine follow-up call" || lower === "none" || lower === "n/a" || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanNotes) || lower.startsWith("quick scheduled") || lower.startsWith("batch scheduled") || lower.startsWith("initial follow-up for") || lower.startsWith("initial follow up for")) {
+        cleanNotes = null;
+      }
+    }
     const followup = {
       id: crypto.randomUUID(),
       workspace_id: workspaceId,
@@ -1090,7 +1682,7 @@ var Database = class {
       scheduled_time: data.scheduled_time || "10:30",
       type: data.type || "Call",
       status,
-      notes: data.notes || null,
+      notes: cleanNotes,
       created_at: now,
       updated_at: now
     };
@@ -1117,6 +1709,15 @@ var Database = class {
     followup.notes = data.notes || followup.notes;
     followup.completed_at = now;
     followup.updated_at = now;
+    this.store.followups.forEach((f) => {
+      if (f.id !== followup.id && f.quotation_id === followup.quotation_id && ["Scheduled", "Due", "Overdue"].includes(f.status)) {
+        f.status = "Completed";
+        f.outcome = data.outcome;
+        f.completed_at = now;
+        f.updated_at = now;
+        this.syncFollowUpToSupabase(f);
+      }
+    });
     this.addActivity({
       workspace_id: workspaceId,
       quotation_id: followup.quotation_id,
@@ -1157,8 +1758,22 @@ var Database = class {
     }
     const quote = this.store.quotations.find((q) => q.id === followup.quotation_id && q.workspace_id === workspaceId);
     if (quote) {
+      const oldStatus = quote.app_status;
+      const autoStage = this.deriveStageFromOutcome(quote.app_status, data.outcome);
+      if (autoStage !== quote.app_status) {
+        quote.app_status = autoStage;
+        this.addActivity({
+          workspace_id: workspaceId,
+          quotation_id: quote.id,
+          activity_type: "status_changed",
+          description: `Pipeline stage auto-advanced: ${oldStatus} \u2192 ${autoStage}`,
+          metadata: { old: oldStatus, new: autoStage, trigger: data.outcome }
+        });
+      }
       if (data.outcome === "Not interested") {
-        quote.app_status = "Lost";
+        quote.temperature = "cold";
+      } else if (data.outcome === "Interested" || data.outcome === "Meeting fixed") {
+        quote.temperature = "hot";
       }
       quote.updated_at = now;
       this.syncQuotationToSupabase(quote);
@@ -1198,6 +1813,16 @@ var Database = class {
     if (notes) {
       followup.notes = notes;
     }
+    this.store.followups.forEach((f) => {
+      if (f.id !== followup.id && f.quotation_id === followup.quotation_id && ["Scheduled", "Due", "Overdue"].includes(f.status)) {
+        f.status = "Rescheduled";
+        f.outcome = "Other";
+        f.notes = f.notes ? `${f.notes} (Superseded by newer schedule)` : "Superseded by newer schedule";
+        f.completed_at = now;
+        f.updated_at = now;
+        this.syncFollowUpToSupabase(f);
+      }
+    });
     this.addActivity({
       workspace_id: workspaceId,
       quotation_id: followup.quotation_id,
@@ -1224,25 +1849,41 @@ var Database = class {
     if (!quote) throw new Error("Quotation not found");
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const today = now.split("T")[0];
+    const outcome = actionData.outcome || "Spoke to client";
+    const actionType = actionData.type || "Call";
     const followup = {
       id: crypto.randomUUID(),
       workspace_id: workspaceId,
       quotation_id: quotationId,
       scheduled_date: today,
-      scheduled_time: "10:30",
-      type: actionData.type || "Call",
+      scheduled_time: (/* @__PURE__ */ new Date()).toTimeString().slice(0, 5) || "10:30",
+      type: actionType,
       status: "Completed",
-      outcome: actionData.outcome || "Spoke to client",
-      notes: actionData.notes || `Action recorded (${actionData.type || "Call"})`,
+      outcome,
+      notes: actionData.notes || null,
       completed_at: now,
       created_at: now,
       updated_at: now
     };
     this.store.followups.push(followup);
+    const oldStatus = quote.app_status;
     if (actionData.app_status) {
       quote.app_status = actionData.app_status;
-    } else if (actionData.outcome === "Not interested") {
+    } else {
+      quote.app_status = this.deriveStageFromOutcome(quote.app_status, outcome);
+    }
+    if (outcome === "Not interested") {
       quote.app_status = "Lost";
+      quote.temperature = "cold";
+    } else if (actionData.temperature) {
+      quote.temperature = actionData.temperature;
+    } else if (outcome === "Interested" || outcome === "Meeting fixed") {
+      quote.temperature = "hot";
+    }
+    if (actionData.notes && actionData.notes.trim()) {
+      const entry = `[${actionType} - ${outcome}]: ${actionData.notes.trim()}`;
+      quote.internal_notes = quote.internal_notes ? `${quote.internal_notes}
+${entry}` : entry;
     }
     quote.updated_at = now;
     this.saveStore();
@@ -1252,9 +1893,18 @@ var Database = class {
       workspace_id: workspaceId,
       quotation_id: quotationId,
       activity_type: "followup_completed",
-      description: `Action completed: ${followup.type} - ${followup.outcome}`,
-      metadata: { followup_id: followup.id, outcome: followup.outcome }
+      description: `Action logged: ${actionType} \u2014 ${outcome}${actionData.notes ? ` ("${actionData.notes}")` : ""}`,
+      metadata: { followup_id: followup.id, type: actionType, outcome, notes: actionData.notes }
     });
+    if (quote.app_status !== oldStatus) {
+      this.addActivity({
+        workspace_id: workspaceId,
+        quotation_id: quotationId,
+        activity_type: "status_changed",
+        description: `Pipeline stage updated: ${oldStatus} \u2192 ${quote.app_status}`,
+        metadata: { old: oldStatus, new: quote.app_status }
+      });
+    }
     return { followup, quotation: quote };
   }
   cancelFollowUp(followupId, workspaceId = DEFAULT_WORKSPACE_ID) {
@@ -1555,93 +2205,283 @@ var CITY_KEYWORDS = [
     ]
   },
   {
-    label: "Maharashtra & Goa",
+    label: "Maharashtra",
     keywords: [
+      "maharashtra",
+      "mumbai",
+      "bombay",
       "pune",
-      "goa",
-      "panaji",
-      "panjim",
-      "margao",
-      "madgaon",
+      "nagpur",
+      "nashik",
+      "aurangabad",
+      "chhatrapati sambhajinagar",
+      "thane",
+      "navi mumbai",
+      "solapur",
+      "kolhapur",
       "alibaug",
       "alibag",
       "lonavala",
       "khandala",
       "mahabaleshwar",
-      "nagpur",
-      "nashik",
-      "aurangabad",
-      "kolhapur",
       "satara",
-      "solapur"
+      "panvel",
+      "kalyan",
+      "dombivli",
+      "vasai",
+      "virar",
+      "chembur",
+      "dadar",
+      "andheri",
+      "bandra"
     ]
   },
   {
-    label: "Bangalore / Karnataka",
+    label: "Goa",
     keywords: [
+      "goa",
+      "panaji",
+      "panjim",
+      "margao",
+      "madgaon",
+      "vasco",
+      "mapusa",
+      "ponda",
+      "candolim",
+      "calangute",
+      "baga",
+      "anjuna",
+      "vagator",
+      "morjim",
+      "ashwem",
+      "arambol",
+      "porvorim",
+      "colva",
+      "benaulim",
+      "palolem"
+    ]
+  },
+  {
+    label: "Karnataka",
+    keywords: [
+      "karnataka",
+      "gokarna",
       "bangalore",
       "bengaluru",
       "mysore",
       "mysuru",
       "mangalore",
+      "mangaluru",
       "hubli",
+      "hubballi",
+      "dharwad",
+      "belgaum",
+      "belagavi",
+      "udupi",
+      "manipal",
+      "coorg",
+      "kodagu",
+      "madikeri",
+      "hampi",
+      "hospet",
+      "bellary",
+      "ballari",
+      "shimoga",
+      "shivamogga",
+      "davangere",
+      "davanagere",
+      "gulbarga",
+      "kalaburagi",
+      "tumkur",
+      "tumakuru",
+      "bidar",
+      "bijapur",
+      "vijayapura",
+      "raichur",
+      "chitradurga",
+      "karwar",
+      "chikmagalur",
+      "chikkamagaluru",
+      "kolar",
+      "mandya",
       "whitefield",
       "koramangala",
       "indiranagar",
       "sarjapur",
       "electronic city",
-      "yelahanka"
+      "yelahanka",
+      "hebbal",
+      "jayanagar"
     ]
   },
   {
-    label: "Hyderabad / Telangana",
+    label: "Telangana",
     keywords: [
+      "telangana",
       "hyderabad",
       "secunderabad",
-      "telangana",
       "cyberabad",
       "gachibowli",
       "jubilee hills",
       "banjara hills",
       "madhapur",
-      "kondapur"
+      "kondapur",
+      "warangal",
+      "nizamabad",
+      "karimnagar"
     ]
   },
   {
-    label: "Tamil Nadu / Chennai",
-    keywords: ["chennai", "madras", "coimbatore", "madurai", "ecr", "omr", "salem", "trichy"]
+    label: "Tamil Nadu",
+    keywords: [
+      "tamil nadu",
+      "tamilnadu",
+      "chennai",
+      "madras",
+      "coimbatore",
+      "madurai",
+      "ecr",
+      "omr",
+      "salem",
+      "trichy",
+      "tiruppur",
+      "tirunelveli",
+      "vellore",
+      "erode"
+    ]
   },
   {
-    label: "Rajasthan / Jaipur",
-    keywords: ["jaipur", "udaipur", "jodhpur", "ajmer", "kota", "bhiwadi", "neemrana", "pushkar", "alwar"]
+    label: "Rajasthan",
+    keywords: [
+      "rajasthan",
+      "jaipur",
+      "udaipur",
+      "jodhpur",
+      "ajmer",
+      "kota",
+      "bhiwadi",
+      "neemrana",
+      "pushkar",
+      "alwar",
+      "bikaner",
+      "bhilwara",
+      "jaisalmer"
+    ]
   },
   {
     label: "Gujarat",
-    keywords: ["ahmedabad", "surat", "vadodara", "baroda", "rajkot", "gandhinagar", "bhavnagar", "vapi"]
+    keywords: [
+      "gujarat",
+      "ahmedabad",
+      "surat",
+      "vadodara",
+      "baroda",
+      "rajkot",
+      "gandhinagar",
+      "bhavnagar",
+      "vapi",
+      "valsad",
+      "jamnagar",
+      "junagadh",
+      "anand"
+    ]
   },
   {
     label: "Punjab / Chandigarh",
-    keywords: ["chandigarh", "mohali", "panchkula", "ludhiana", "amritsar", "jalandhar", "patiala", "zirakpur"]
+    keywords: [
+      "punjab",
+      "chandigarh",
+      "mohali",
+      "panchkula",
+      "ludhiana",
+      "amritsar",
+      "jalandhar",
+      "patiala",
+      "zirakpur",
+      "bathinda",
+      "pathankot"
+    ]
   },
   {
     label: "Uttar Pradesh",
-    keywords: ["lucknow", "kanpur", "varanasi", "agra", "meerut", "prayagraj", "allahabad", "bareilly", "ayodhya"]
+    keywords: [
+      "uttar pradesh",
+      "lucknow",
+      "kanpur",
+      "varanasi",
+      "banaras",
+      "kashi",
+      "agra",
+      "meerut",
+      "prayagraj",
+      "allahabad",
+      "bareilly",
+      "ayodhya",
+      "gorakhpur",
+      "aligarh",
+      "mathura",
+      "vrindavan"
+    ]
   },
   {
-    label: "Kolkata / West Bengal",
-    keywords: ["kolkata", "calcutta", "howrah", "salt lake", "new town", "siliguri", "durgapur"]
+    label: "West Bengal",
+    keywords: [
+      "west bengal",
+      "bengal",
+      "kolkata",
+      "calcutta",
+      "howrah",
+      "salt lake",
+      "new town",
+      "siliguri",
+      "durgapur",
+      "asansol",
+      "darjeeling"
+    ]
   },
   {
-    label: "Uttarakhand / Dehradun",
-    keywords: ["dehradun", "rishikesh", "haridwar", "mussoorie", "nainital", "haldwani", "roorkee"]
+    label: "Uttarakhand",
+    keywords: [
+      "uttarakhand",
+      "dehradun",
+      "rishikesh",
+      "haridwar",
+      "mussoorie",
+      "nainital",
+      "haldwani",
+      "roorkee",
+      "rudrapur"
+    ]
   },
   {
     label: "Himachal Pradesh",
-    keywords: ["shimla", "manali", "kasauli", "dharamshala", "solan", "kullu"]
+    keywords: ["himachal pradesh", "himachal", "shimla", "manali", "kasauli", "dharamshala", "solan", "kullu", "mandi"]
   },
   {
     label: "Kerala",
-    keywords: ["kochi", "cochin", "trivandrum", "thiruvananthapuram", "calicut", "kozhikode", "wayanad", "kottayam", "munnar"]
+    keywords: [
+      "kerala",
+      "kochi",
+      "cochin",
+      "trivandrum",
+      "thiruvananthapuram",
+      "calicut",
+      "kozhikode",
+      "wayanad",
+      "kottayam",
+      "munnar",
+      "thrissur",
+      "alleppey",
+      "alappuzha"
+    ]
+  },
+  {
+    label: "Andhra Pradesh",
+    keywords: ["andhra pradesh", "andhra", "visakhapatnam", "vizag", "vijayawada", "guntur", "tirupati", "nellore", "kurnool"]
+  },
+  {
+    label: "Madhya Pradesh",
+    keywords: ["madhya pradesh", "indore", "bhopal", "jabalpur", "gwalior", "ujjain"]
   },
   {
     label: "Assam / Northeast",
@@ -2322,41 +3162,72 @@ var SyncService = class {
       let unchangedCount = 0;
       let failedCount = 0;
       const errorDetails = [];
+      const skippedRows = [];
       const now = (/* @__PURE__ */ new Date()).toISOString();
       const todayStr = now.split("T")[0];
       const seenSourceIds = /* @__PURE__ */ new Set();
+      const keptQuotes = [];
       const followupDaysConfig = (settings.followup_days || "3,7,14,21,30").split(",").map((n) => parseInt(n.trim(), 10)).filter((n) => !isNaN(n) && n > 0);
       const defaultTime = settings.default_time || "10:30";
       for (let i = 0; i < rows.length; i++) {
         const row = rows[i];
         try {
-          const rawId = row[colMap["id"]];
-          const rawClientName = row[colMap["Client Name"]];
-          const rawTimestamp = row[colMap["Timestamp"]];
-          const rawPrice = row[colMap["Quotation Price"]];
-          const rawSender = row[colMap["Sender Name"]];
-          const rawDimensions = row[colMap["Pool Dimensions"]];
-          const rawPoolType = row[colMap["Pool Type"]];
-          const rawContact = row[colMap["Contact Number"]];
-          const rawStatus = row[colMap["Status"]];
+          let rawId = row[colMap["id"]];
+          let rawClientName = row[colMap["Client Name"]];
+          let rawTimestamp = row[colMap["Timestamp"]];
+          let rawPrice = row[colMap["Quotation Price"]];
+          let rawSender = row[colMap["Sender Name"]];
+          let rawDimensions = row[colMap["Pool Dimensions"]];
+          let rawPoolType = row[colMap["Pool Type"]];
+          let rawContact = row[colMap["Contact Number"]];
+          let rawStatus = row[colMap["Status"]];
+          if (!rawClientName && rawId && typeof rawId === "string" && rawId.includes("_")) {
+            const parts = rawId.split("_");
+            rawClientName = parts[0];
+            if (!rawContact && parts[1]) rawContact = parts[1];
+          }
+          if (!rawPrice && rawDimensions && /^\d+$/.test(String(rawDimensions).trim())) {
+            rawPrice = rawDimensions;
+          }
           const rawFollowUpDate = row["FollowUpDate"] || row["followup_date"] || row["Follow Up Date"];
           const rawTemperature = row["Temperature"] || row["temperature"];
           const rawNotes = row["Notes"] || row["notes"];
           const rawNextAction = row["NextAction"] || row["next_action"];
           const sourceId = normalizeText(rawId);
           if (!sourceId) {
+            skippedRows.push({
+              row_number: i + 1,
+              reason: "Empty id column (shifted or empty row)",
+              raw: row
+            });
             throw new Error(`Row #${i + 1} has an empty 'id'`);
           }
           const clientName = normalizeText(rawClientName);
           if (!clientName) {
+            skippedRows.push({
+              row_number: i + 1,
+              source_id: sourceId,
+              reason: "Empty Client Name column",
+              raw: row
+            });
             throw new Error(`Row #${i + 1} (id: ${sourceId}) has an empty 'Client Name'`);
           }
           seenSourceIds.add(sourceId);
+          const quotationDateNote = extractNoteFromDateField(rawTimestamp);
           const quotationDate = normalizeDate(rawTimestamp);
-          const sheetFollowUpDate = rawFollowUpDate && String(rawFollowUpDate).trim() ? normalizeDate(rawFollowUpDate) : null;
+          const followUpDateNote = extractNoteFromDateField(rawFollowUpDate);
+          const sheetFollowUpDate = rawFollowUpDate && String(rawFollowUpDate).trim() ? normalizeOptionalDate(rawFollowUpDate) : null;
           const quotationPrice = normalizePrice(rawPrice);
           const phoneObj = normalizePhone(rawContact);
           if (isTrialRecord(clientName, phoneObj.normalized, phoneObj.raw)) {
+            skippedRows.push({
+              row_number: i + 1,
+              source_id: sourceId,
+              client_name: clientName,
+              contact_number: phoneObj.display || phoneObj.raw,
+              reason: 'Trial record ("Valued Client" / test contact number)',
+              raw: row
+            });
             const existingQuotation2 = db.findQuotationBySourceId(sourceId, workspaceId);
             if (existingQuotation2) {
               db.deleteQuotation(existingQuotation2.id, workspaceId);
@@ -2367,14 +3238,87 @@ var SyncService = class {
           const poolType = normalizeText(rawPoolType);
           const senderName = normalizeText(rawSender);
           const sourceStatus = normalizeText(rawStatus) || "SENT";
-          let initialTemperature = "warm";
+          const upperStatus = sourceStatus.toUpperCase();
+          let mappedAppStatus = "New";
+          if (upperStatus === "WON") {
+            mappedAppStatus = "Won";
+          } else if (upperStatus === "LOST") {
+            mappedAppStatus = "Lost";
+          } else if (upperStatus === "CANCELLED" || upperStatus === "CANCEL") {
+            mappedAppStatus = "Cancelled";
+          }
+          const baseName = normalizeClientBaseName(clientName);
+          const dupIdx = keptQuotes.findIndex((k) => {
+            if (k.sourceId === sourceId) return false;
+            const kBase = normalizeClientBaseName(k.clientName);
+            if (kBase !== baseName) return false;
+            if (phonesMatchOrPrefix(phoneObj.raw, k.phoneRaw)) return true;
+            if (quotationDate && k.quotationDate === quotationDate && quotationPrice > 0 && k.quotationPrice === quotationPrice) {
+              return true;
+            }
+            return false;
+          });
+          if (dupIdx !== -1) {
+            const existingKept = keptQuotes[dupIdx];
+            const p1Len = phoneObj.raw.replace(/\D/g, "").length;
+            const p2Len = existingKept.phoneRaw.replace(/\D/g, "").length;
+            if (p1Len > p2Len) {
+              skippedRows.push({
+                row_number: existingKept.rowIdx + 1,
+                source_id: existingKept.sourceId,
+                client_name: existingKept.clientName,
+                contact_number: existingKept.phoneDisplay || existingKept.phoneRaw,
+                reason: `Duplicate of ${clientName} (${phoneObj.display || phoneObj.raw}) - merged into complete record`,
+                raw: rows[existingKept.rowIdx]
+              });
+              keptQuotes[dupIdx] = {
+                sourceId,
+                clientName,
+                phoneRaw: phoneObj.raw,
+                phoneDisplay: phoneObj.display || phoneObj.normalized,
+                quotationDate,
+                quotationPrice,
+                poolDimensions,
+                rowIdx: i
+              };
+            } else {
+              skippedRows.push({
+                row_number: i + 1,
+                source_id: sourceId,
+                client_name: clientName,
+                contact_number: phoneObj.display || phoneObj.raw,
+                reason: `Duplicate of ${existingKept.clientName} (${existingKept.phoneDisplay || existingKept.phoneRaw})`,
+                raw: row
+              });
+              unchangedCount++;
+              continue;
+            }
+          } else {
+            keptQuotes.push({
+              sourceId,
+              clientName,
+              phoneRaw: phoneObj.raw,
+              phoneDisplay: phoneObj.display || phoneObj.normalized,
+              quotationDate,
+              quotationPrice,
+              poolDimensions,
+              rowIdx: i
+            });
+          }
+          const ageDaysForTemp = calculateQuotationAgeDays(quotationDate);
+          let initialTemperature = mappedAppStatus === "Lost" || mappedAppStatus === "Cancelled" ? "cold" : ageDaysForTemp > 45 ? "cold" : ageDaysForTemp <= 7 && quotationPrice >= 1e6 ? "hot" : "warm";
           if (rawTemperature) {
             const t = String(rawTemperature).trim().toLowerCase();
             if (t === "hot" || t === "cold" || t === "warm") {
               initialTemperature = t;
             }
           }
-          const initialNotes = rawNotes && String(rawNotes).trim() ? String(rawNotes).trim() : null;
+          const noteParts = [
+            rawNotes && String(rawNotes).trim() ? String(rawNotes).trim() : null,
+            quotationDateNote ? `[Sheet Date Note]: ${quotationDateNote}` : null,
+            followUpDateNote ? `[Sheet Follow-Up Note]: ${followUpDateNote}` : null
+          ].filter(Boolean);
+          const initialNotes = noteParts.length > 0 ? noteParts.join("\n") : null;
           const rawLocation = row["Location"] || row["location"] || row["City"] || row["city"] || row["Region"] || row["region"];
           const explicitLocation = normalizeText(rawLocation);
           const inferredLocation = explicitLocation || inferLocationFromText(initialNotes) || inferLocationFromText(clientName) || inferLocationFromPhone(phoneObj.raw || phoneObj.normalized);
@@ -2389,7 +3333,48 @@ var SyncService = class {
           );
           const existingQuotation = db.findQuotationBySourceId(sourceId, workspaceId);
           if (existingQuotation) {
-            unchangedCount++;
+            let targetAppStatus = existingQuotation.app_status;
+            if (upperStatus === "WON") {
+              targetAppStatus = "Won";
+            } else if (upperStatus === "LOST") {
+              targetAppStatus = "Lost";
+            } else if (upperStatus === "CANCELLED" || upperStatus === "CANCEL") {
+              targetAppStatus = "Cancelled";
+            }
+            const incomingPhone = phoneObj.display || phoneObj.normalized;
+            const safeContactNumber = isValidPhone(incomingPhone) ? incomingPhone : isValidPhone(existingQuotation.contact_number) ? existingQuotation.contact_number : "";
+            const safeContactRaw = isValidPhone(incomingPhone) ? phoneObj.raw : isValidPhone(existingQuotation.contact_number) ? existingQuotation.contact_number_raw || phoneObj.raw : phoneObj.raw;
+            const { changed } = db.updateQuotationSheetFields(
+              existingQuotation.id,
+              {
+                client_name: clientName,
+                quotation_price: quotationPrice,
+                sender_name: senderName,
+                pool_dimensions: poolDimensions,
+                pool_type: poolType,
+                contact_number: safeContactNumber,
+                contact_number_raw: safeContactRaw,
+                source_status: sourceStatus,
+                app_status: targetAppStatus,
+                source_last_seen_at: now,
+                source_updated_at: now,
+                source_present: true
+              },
+              workspaceId
+            );
+            if (initialNotes && (!existingQuotation.internal_notes || !existingQuotation.internal_notes.includes(initialNotes))) {
+              const mergedNotes = existingQuotation.internal_notes ? `${existingQuotation.internal_notes}
+${initialNotes}` : initialNotes;
+              db.updateQuotationAppFields(existingQuotation.id, { internal_notes: mergedNotes }, workspaceId);
+            }
+            if (!existingQuotation.location && inferredLocation) {
+              db.updateQuotationAppFields(existingQuotation.id, { location: inferredLocation }, workspaceId);
+            }
+            if (changed) {
+              updatedCount++;
+            } else {
+              unchangedCount++;
+            }
             continue;
           }
           const newQuote = db.insertQuotation(
@@ -2408,7 +3393,7 @@ var SyncService = class {
               source_status: sourceStatus,
               temperature: initialTemperature,
               priority: "normal",
-              app_status: "New",
+              app_status: mappedAppStatus,
               source_present: true,
               source_last_seen_at: now,
               source_updated_at: now,
@@ -2425,7 +3410,7 @@ var SyncService = class {
                 scheduled_date: sheetFollowUpDate,
                 scheduled_time: defaultTime,
                 type: "Call",
-                notes: rawNextAction ? `Sheet next action: ${rawNextAction}` : "Follow-up date from Google Sheet"
+                notes: rawNextAction ? rawNextAction.trim() : null
               },
               workspaceId
             );
@@ -2441,7 +3426,7 @@ var SyncService = class {
                   scheduled_date: targetDateStr,
                   scheduled_time: defaultTime,
                   type: "Call",
-                  notes: "Day 3 follow-up"
+                  notes: null
                 },
                 workspaceId
               );
@@ -2458,6 +3443,7 @@ var SyncService = class {
           });
         }
       }
+      db.sanitizeAndDeduplicateStore(workspaceId);
       let finalStatus = "completed";
       if (failedCount > 0) {
         finalStatus = createdCount + updatedCount + unchangedCount > 0 ? "completed_with_errors" : "failed";
@@ -2473,6 +3459,7 @@ var SyncService = class {
           records_failed: failedCount,
           status: finalStatus,
           error_details: errorDetails,
+          skipped_rows: skippedRows,
           error_message: failedCount > 0 ? `${failedCount} row(s) failed during sync.` : null
         },
         workspaceId
@@ -2516,6 +3503,10 @@ async function ensureDataReady() {
 function createExpressApp() {
   const app = express();
   app.use(express.json({ limit: "10mb" }));
+  app.use((_req, res, next) => {
+    res.setHeader("Cross-Origin-Opener-Policy", "same-origin-allow-popups");
+    next();
+  });
   app.use(async (req, res, next) => {
     try {
       if (db.getQuotations(DEFAULT_WORKSPACE_ID).length === 0) {
@@ -2561,18 +3552,41 @@ function createExpressApp() {
       const activeQuotations = quotations.filter((q) => activeStatuses.includes(q.app_status));
       const wonQuotations = quotations.filter((q) => q.app_status === "Won");
       const lostQuotations = quotations.filter((q) => q.app_status === "Lost" || q.app_status === "Cancelled");
-      const activeQuotedValue = activeQuotations.reduce((sum, q) => sum + (q.quotation_price || 0), 0);
+      const latestActiveByClient = /* @__PURE__ */ new Map();
+      for (const q of activeQuotations) {
+        const key = q.client_id || normalizeClientBaseName(q.client_name) || q.id;
+        const existing = latestActiveByClient.get(key);
+        if (!existing || (q.quotation_date || "") > (existing.quotation_date || "")) {
+          latestActiveByClient.set(key, q);
+        }
+      }
+      const uniqueActiveQuotes = Array.from(latestActiveByClient.values());
+      const activeQuotedValue = uniqueActiveQuotes.reduce((sum, q) => sum + (q.quotation_price || 0), 0);
       const wonQuotedValue = wonQuotations.reduce((sum, q) => sum + (q.quotation_price || 0), 0);
-      const hotValue = activeQuotations.filter((q) => q.temperature === "hot").reduce((sum, q) => sum + (q.quotation_price || 0), 0);
-      const warmValue = activeQuotations.filter((q) => q.temperature === "warm").reduce((sum, q) => sum + (q.quotation_price || 0), 0);
-      const coldValue = activeQuotations.filter((q) => q.temperature === "cold").reduce((sum, q) => sum + (q.quotation_price || 0), 0);
-      const overdueFollowups = followups.filter((f) => f.status === "Overdue");
-      const dueTodayFollowups = followups.filter((f) => f.status === "Due");
-      const upcomingFollowups = followups.filter((f) => f.status === "Scheduled");
+      const hotValue = uniqueActiveQuotes.filter((q) => q.temperature === "hot").reduce((sum, q) => sum + (q.quotation_price || 0), 0);
+      const warmValue = uniqueActiveQuotes.filter((q) => q.temperature === "warm").reduce((sum, q) => sum + (q.quotation_price || 0), 0);
+      const coldValue = uniqueActiveQuotes.filter((q) => q.temperature === "cold").reduce((sum, q) => sum + (q.quotation_price || 0), 0);
+      const todayStr = (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
+      const activeFupByQuote = /* @__PURE__ */ new Map();
+      for (const f of followups) {
+        if (!["Scheduled", "Due", "Overdue"].includes(f.status)) continue;
+        const existing = activeFupByQuote.get(f.quotation_id);
+        if (!existing) {
+          activeFupByQuote.set(f.quotation_id, f);
+        } else {
+          const fFut = f.scheduled_date > todayStr ? 1 : 0;
+          const eFut = existing.scheduled_date > todayStr ? 1 : 0;
+          if (fFut > eFut || fFut === eFut && (f.updated_at || "") > (existing.updated_at || "")) {
+            activeFupByQuote.set(f.quotation_id, f);
+          }
+        }
+      }
+      const dedupActiveFollowups = Array.from(activeFupByQuote.values());
+      const overdueFollowups = dedupActiveFollowups.filter((f) => f.status === "Overdue");
+      const dueTodayFollowups = dedupActiveFollowups.filter((f) => f.status === "Due");
+      const upcomingFollowups = dedupActiveFollowups.filter((f) => f.status === "Scheduled");
       const quotationsWithNoNextAction = activeQuotations.filter((q) => {
-        const hasFutureFollowup = followups.some(
-          (f) => f.quotation_id === q.id && ["Scheduled", "Due", "Overdue"].includes(f.status)
-        );
+        const hasFutureFollowup = activeFupByQuote.has(q.id);
         if (hasFutureFollowup) return false;
         const hasActionTaken = followups.some(
           (f) => f.quotation_id === q.id && f.status === "Completed"
@@ -2582,6 +3596,7 @@ function createExpressApp() {
       res.json({
         totalQuotations,
         activeCount: activeQuotations.length,
+        uniqueActiveClients: uniqueActiveQuotes.length,
         wonCount: wonQuotations.length,
         lostCount: lostQuotations.length,
         dueTodayCount: dueTodayFollowups.length,
@@ -2593,9 +3608,9 @@ function createExpressApp() {
         formattedActiveValue: formatIndianCurrency(activeQuotedValue),
         formattedWonValue: formatIndianCurrency(wonQuotedValue),
         temperatureBreakdown: {
-          hot: { count: activeQuotations.filter((q) => q.temperature === "hot").length, value: hotValue },
-          warm: { count: activeQuotations.filter((q) => q.temperature === "warm").length, value: warmValue },
-          cold: { count: activeQuotations.filter((q) => q.temperature === "cold").length, value: coldValue }
+          hot: { count: uniqueActiveQuotes.filter((q) => q.temperature === "hot").length, value: hotValue },
+          warm: { count: uniqueActiveQuotes.filter((q) => q.temperature === "warm").length, value: warmValue },
+          cold: { count: uniqueActiveQuotes.filter((q) => q.temperature === "cold").length, value: coldValue }
         }
       });
     } catch (err) {
@@ -2709,7 +3724,16 @@ function createExpressApp() {
       if (!quote) {
         return res.status(404).json({ error: "Quotation not found" });
       }
-      res.json(quote);
+      const client = quote.client_id ? db.getClientById(quote.client_id, DEFAULT_WORKSPACE_ID) : null;
+      const followups = db.getFollowUpsByQuotationId(quote.id, DEFAULT_WORKSPACE_ID);
+      const activities = db.getActivitiesByQuotationId(quote.id, DEFAULT_WORKSPACE_ID);
+      res.json({
+        quotation: quote,
+        client,
+        followups,
+        activities,
+        ...quote
+      });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
@@ -2753,6 +3777,31 @@ function createExpressApp() {
       res.status(500).json({ error: err.message });
     }
   });
+  apiRouter.post("/quotations/:id/action", async (req, res) => {
+    try {
+      const { type, outcome, notes, app_status, temperature } = req.body;
+      const result = db.logQuotationAction(
+        req.params.id,
+        {
+          type: type || "Call",
+          outcome: outcome || "Spoke to client",
+          notes,
+          app_status,
+          temperature
+        },
+        DEFAULT_WORKSPACE_ID
+      );
+      const recentActs = db.getActivitiesByQuotationId(req.params.id, DEFAULT_WORKSPACE_ID).slice(0, 3);
+      await Promise.allSettled([
+        db.syncFollowUpToSupabase(result.followup),
+        db.syncQuotationToSupabase(result.quotation),
+        ...recentActs.map((a) => db.syncActivityToSupabase(a))
+      ]);
+      res.json({ followup: result.followup, quotation: result.quotation });
+    } catch (err) {
+      res.status(err.message === "Quotation not found" ? 404 : 500).json({ error: err.message });
+    }
+  });
   apiRouter.post("/quotations/:id/archive", (req, res) => {
     try {
       const updated = db.archiveQuotation(req.params.id, DEFAULT_WORKSPACE_ID);
@@ -2773,6 +3822,18 @@ function createExpressApp() {
       res.json({ success: true });
     } catch (err) {
       res.status(500).json({ error: err.message });
+    }
+  });
+  apiRouter.post("/quotations", (req, res) => {
+    try {
+      const { client_name, contact_number, quotation_price } = req.body;
+      if (!client_name || !contact_number || quotation_price === void 0) {
+        return res.status(400).json({ error: "client_name, contact_number, and quotation_price are required" });
+      }
+      const result = db.createDirectQuotation(req.body, DEFAULT_WORKSPACE_ID);
+      res.status(201).json(result);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
     }
   });
   apiRouter.get("/followups", (req, res) => {
@@ -2840,7 +3901,7 @@ function createExpressApp() {
       res.status(400).json({ error: err.message });
     }
   });
-  const handleFollowupComplete = (req, res) => {
+  const handleFollowupComplete = async (req, res) => {
     try {
       const {
         outcome,
@@ -2848,7 +3909,6 @@ function createExpressApp() {
         next_followup_date,
         next_followup_time,
         next_followup_type,
-        next_followup_notes,
         temperature,
         app_status
       } = req.body;
@@ -2875,13 +3935,35 @@ function createExpressApp() {
         },
         DEFAULT_WORKSPACE_ID
       );
-      if (temperature || app_status) {
-        const quoteId = result?.completed?.quotation_id;
-        if (quoteId) {
-          db.updateQuotation(quoteId, { temperature, app_status }, DEFAULT_WORKSPACE_ID);
+      const finalTemp = outcome === "Not interested" ? "cold" : temperature;
+      const finalStatus = outcome === "Not interested" ? "Lost" : app_status;
+      const quoteId = result?.completed?.quotation_id;
+      let updatedQuote = null;
+      if (quoteId && (finalTemp || finalStatus)) {
+        updatedQuote = db.updateQuotation(
+          quoteId,
+          { temperature: finalTemp, app_status: finalStatus },
+          DEFAULT_WORKSPACE_ID
+        );
+      } else if (quoteId) {
+        updatedQuote = db.getQuotationById(quoteId, DEFAULT_WORKSPACE_ID);
+      }
+      const syncTasks = [db.syncFollowUpToSupabase(result.completed)];
+      if (result.nextFollowup) syncTasks.push(db.syncFollowUpToSupabase(result.nextFollowup));
+      if (updatedQuote) syncTasks.push(db.syncQuotationToSupabase(updatedQuote));
+      if (quoteId) {
+        const recentActs = db.getActivitiesByQuotationId(quoteId, DEFAULT_WORKSPACE_ID).slice(0, 4);
+        for (const act of recentActs) {
+          syncTasks.push(db.syncActivityToSupabase(act));
         }
       }
-      res.json({ success: true, followup: result.completed, nextFollowup: result.nextFollowup });
+      await Promise.allSettled(syncTasks);
+      res.json({
+        success: true,
+        completed: result.completed,
+        followup: result.completed,
+        nextFollowup: result.nextFollowup
+      });
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
@@ -2908,6 +3990,41 @@ function createExpressApp() {
         return res.status(404).json({ error: "Follow-up not found" });
       }
       res.json(updated);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+  apiRouter.post("/followups/:id/cancel", (req, res) => {
+    try {
+      const canceled = db.cancelFollowUp(req.params.id, DEFAULT_WORKSPACE_ID);
+      if (!canceled) {
+        return res.status(404).json({ error: "Follow-up not found" });
+      }
+      res.json(canceled);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+  apiRouter.post("/followups/bulk-assign", (req, res) => {
+    try {
+      const { followupIds, senderName } = req.body;
+      if (!Array.isArray(followupIds) || !senderName) {
+        return res.status(400).json({ error: "followupIds array and senderName are required" });
+      }
+      const result = db.bulkAssignFollowUps(followupIds, senderName, DEFAULT_WORKSPACE_ID);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  });
+  apiRouter.post("/followups/bulk-reschedule", (req, res) => {
+    try {
+      const { followupIds, scheduledDate, notes } = req.body;
+      if (!Array.isArray(followupIds) || !scheduledDate) {
+        return res.status(400).json({ error: "followupIds array and scheduledDate are required" });
+      }
+      const result = db.bulkRescheduleFollowUps(followupIds, scheduledDate, notes, DEFAULT_WORKSPACE_ID);
+      res.json(result);
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
@@ -3058,24 +4175,29 @@ function createExpressApp() {
       res.status(500).json({ error: err.message });
     }
   });
-  apiRouter.patch("/settings", (req, res) => {
+  const handleUpdateSettings = (req, res) => {
     try {
-      const { sheet_id, sheet_gid, auto_sync_interval, followup_days, default_time } = req.body;
+      const { sheet_id, sheet_gid, auto_sync_interval, followup_days, default_time, supabase_url, supabase_key } = req.body;
+      if (supabase_url && supabase_key) {
+        db.initSupabase(supabase_url, supabase_key);
+      }
       const updated = db.updateSettings(
         DEFAULT_WORKSPACE_ID,
         {
-          sheet_id,
-          sheet_gid,
-          auto_sync_interval,
-          followup_days,
-          default_time
+          ...sheet_id !== void 0 ? { sheet_id } : {},
+          ...sheet_gid !== void 0 ? { sheet_gid } : {},
+          ...auto_sync_interval !== void 0 ? { auto_sync_interval } : {},
+          ...followup_days !== void 0 ? { followup_days } : {},
+          ...default_time !== void 0 ? { default_time } : {}
         }
       );
-      res.json(updated);
+      res.json({ settings: updated, supabase: db.getSupabaseStatus() });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
-  });
+  };
+  apiRouter.patch("/settings", handleUpdateSettings);
+  apiRouter.put("/settings", handleUpdateSettings);
   apiRouter.post("/supabase/connect", (req, res) => {
     try {
       const { url, key } = req.body;
@@ -3102,7 +4224,30 @@ function createExpressApp() {
       res.status(500).json({ error: err.message });
     }
   });
+  apiRouter.post("/supabase/push", async (req, res) => {
+    try {
+      await db.syncAllToSupabase(DEFAULT_WORKSPACE_ID);
+      res.json({
+        success: true,
+        message: "All local quotation records synced to Supabase successfully."
+      });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
   apiRouter.post("/supabase/hydrate", async (req, res) => {
+    try {
+      const success = await db.hydrateFromSupabase(DEFAULT_WORKSPACE_ID);
+      res.json({
+        success,
+        quotationsCount: db.getQuotations(DEFAULT_WORKSPACE_ID).length,
+        clientsCount: db.getClients(DEFAULT_WORKSPACE_ID).length
+      });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+  apiRouter.post("/supabase/pull", async (req, res) => {
     try {
       const success = await db.hydrateFromSupabase(DEFAULT_WORKSPACE_ID);
       res.json({
@@ -3116,10 +4261,13 @@ function createExpressApp() {
   });
   app.use("/api", apiRouter);
   app.use("/", apiRouter);
+  app.all("/api/*", (req, res) => {
+    res.status(404).json({ error: `API route not found: ${req.method} ${req.originalUrl || req.path}` });
+  });
   return app;
 }
 
-// api/index.ts
+// server/vercelHandler.ts
 var appInstance = null;
 function getApp() {
   if (!appInstance) {
@@ -3130,43 +4278,24 @@ function getApp() {
 function handler(req, res) {
   try {
     const customReq = req;
-    let resolvedUrl = customReq.url || '/';
-
-    const isInternalPath =
-      resolvedUrl === '/' ||
-      resolvedUrl === '/api' ||
-      resolvedUrl.startsWith('/api?') ||
-      resolvedUrl.includes('index.js') ||
-      resolvedUrl.includes('index');
-
+    let resolvedUrl = customReq.url || "/";
+    const isInternalPath = resolvedUrl === "/" || resolvedUrl === "/api" || resolvedUrl.startsWith("/api?") || resolvedUrl.includes("index.js") || resolvedUrl.includes("index");
     if (isInternalPath) {
-      const forwardedUri =
-        customReq.headers?.['x-forwarded-uri'] ||
-        customReq.headers?.['x-invoke-path'] ||
-        customReq.headers?.['x-original-url'];
-
-      if (typeof forwardedUri === 'string' && (forwardedUri.startsWith('/api/') || forwardedUri === '/api')) {
+      const forwardedUri = customReq.headers?.["x-forwarded-uri"] || customReq.headers?.["x-invoke-path"] || customReq.headers?.["x-original-url"];
+      if (typeof forwardedUri === "string" && (forwardedUri.startsWith("/api/") || forwardedUri === "/api")) {
         resolvedUrl = forwardedUri;
-      } else if (
-        customReq.headers?.['x-matched-path'] &&
-        typeof customReq.headers['x-matched-path'] === 'string' &&
-        customReq.headers['x-matched-path'].startsWith('/api/') &&
-        !customReq.headers['x-matched-path'].includes('index')
-      ) {
-        resolvedUrl = customReq.headers['x-matched-path'];
-      } else if (customReq.headers?.['x-now-route-matches']) {
-        const match = String(customReq.headers['x-now-route-matches']).match(/1=([^&]+)/);
+      } else if (customReq.headers?.["x-matched-path"] && typeof customReq.headers["x-matched-path"] === "string" && customReq.headers["x-matched-path"].startsWith("/api/") && !customReq.headers["x-matched-path"].includes("index")) {
+        resolvedUrl = customReq.headers["x-matched-path"];
+      } else if (customReq.headers?.["x-now-route-matches"]) {
+        const match = String(customReq.headers["x-now-route-matches"]).match(/1=([^&]+)/);
         if (match && match[1]) {
           resolvedUrl = `/api/${decodeURIComponent(match[1])}`;
         }
       } else if (customReq.query?.path) {
-        const queryPath = Array.isArray(customReq.query.path)
-          ? customReq.query.path.join('/')
-          : customReq.query.path;
+        const queryPath = Array.isArray(customReq.query.path) ? customReq.query.path.join("/") : customReq.query.path;
         resolvedUrl = `/api/${queryPath}`;
       }
     }
-
     customReq.url = resolvedUrl;
     const app = getApp();
     return app(req, res);

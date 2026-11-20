@@ -2,8 +2,11 @@ import Papa from 'papaparse';
 import { db, DEFAULT_WORKSPACE_ID } from './db';
 import {
   normalizePhone,
+  isValidPhone,
   normalizePrice,
   normalizeDate,
+  normalizeOptionalDate,
+  extractNoteFromDateField,
   normalizeText,
   calculateQuotationAgeDays,
   isTrialRecord,
@@ -231,8 +234,12 @@ export class SyncService {
 
           seenSourceIds.add(sourceId);
 
+          const quotationDateNote = extractNoteFromDateField(rawTimestamp);
           const quotationDate = normalizeDate(rawTimestamp);
-          const sheetFollowUpDate = rawFollowUpDate && String(rawFollowUpDate).trim() ? normalizeDate(rawFollowUpDate) : null;
+          const followUpDateNote = extractNoteFromDateField(rawFollowUpDate);
+          const sheetFollowUpDate = rawFollowUpDate && String(rawFollowUpDate).trim()
+            ? normalizeOptionalDate(rawFollowUpDate)
+            : null;
           const quotationPrice = normalizePrice(rawPrice);
           const phoneObj = normalizePhone(rawContact);
 
@@ -303,12 +310,7 @@ export class SyncService {
                 reason: `Duplicate of ${clientName} (${phoneObj.display || phoneObj.raw}) - merged into complete record`,
                 raw: rows[existingKept.rowIdx],
               });
-              // Purge the previous partial quote from DB if present
-              const prevQuote = db.findQuotationBySourceId(existingKept.sourceId, workspaceId);
-              if (prevQuote) {
-                db.deleteQuotation(prevQuote.id, workspaceId);
-              }
-              // Replace in keptQuotes
+              // Replace in keptQuotes (post-sync sanitizeAndDeduplicateStore safely migrates follow-ups & activities before removing duplicates)
               keptQuotes[dupIdx] = {
                 sourceId,
                 clientName,
@@ -329,11 +331,6 @@ export class SyncService {
                 reason: `Duplicate of ${existingKept.clientName} (${existingKept.phoneDisplay || existingKept.phoneRaw})`,
                 raw: row,
               });
-              // Purge duplicate from DB if it previously existed
-              const existingQuotation = db.findQuotationBySourceId(sourceId, workspaceId);
-              if (existingQuotation) {
-                db.deleteQuotation(existingQuotation.id, workspaceId);
-              }
               unchangedCount++;
               continue;
             }
@@ -350,14 +347,27 @@ export class SyncService {
             });
           }
 
-          let initialTemperature: Temperature = 'warm';
+          const ageDaysForTemp = calculateQuotationAgeDays(quotationDate);
+          let initialTemperature: Temperature =
+            mappedAppStatus === 'Lost' || mappedAppStatus === 'Cancelled'
+              ? 'cold'
+              : ageDaysForTemp > 45
+              ? 'cold'
+              : ageDaysForTemp <= 7 && quotationPrice >= 1000000
+              ? 'hot'
+              : 'warm';
           if (rawTemperature) {
             const t = String(rawTemperature).trim().toLowerCase();
             if (t === 'hot' || t === 'cold' || t === 'warm') {
               initialTemperature = t as Temperature;
             }
           }
-          const initialNotes = rawNotes && String(rawNotes).trim() ? String(rawNotes).trim() : null;
+          const noteParts = [
+            rawNotes && String(rawNotes).trim() ? String(rawNotes).trim() : null,
+            quotationDateNote ? `[Sheet Date Note]: ${quotationDateNote}` : null,
+            followUpDateNote ? `[Sheet Follow-Up Note]: ${followUpDateNote}` : null,
+          ].filter(Boolean);
+          const initialNotes = noteParts.length > 0 ? noteParts.join('\n') : null;
 
           const rawLocation = row['Location'] || row['location'] || row['City'] || row['city'] || row['Region'] || row['region'];
           const explicitLocation = normalizeText(rawLocation);
@@ -393,6 +403,19 @@ export class SyncService {
               targetAppStatus = 'Cancelled';
             }
 
+            // NEVER overwrite an existing valid 10-digit contact_number with an empty/truncated sheet phone
+            const incomingPhone = phoneObj.display || phoneObj.normalized;
+            const safeContactNumber = isValidPhone(incomingPhone)
+              ? incomingPhone
+              : isValidPhone(existingQuotation.contact_number)
+              ? existingQuotation.contact_number
+              : '';
+            const safeContactRaw = isValidPhone(incomingPhone)
+              ? phoneObj.raw
+              : isValidPhone(existingQuotation.contact_number)
+              ? existingQuotation.contact_number_raw || phoneObj.raw
+              : phoneObj.raw;
+
             const { changed } = db.updateQuotationSheetFields(
               existingQuotation.id,
               {
@@ -401,8 +424,8 @@ export class SyncService {
                 sender_name: senderName,
                 pool_dimensions: poolDimensions,
                 pool_type: poolType,
-                contact_number: phoneObj.display || phoneObj.normalized,
-                contact_number_raw: phoneObj.raw,
+                contact_number: safeContactNumber,
+                contact_number_raw: safeContactRaw,
                 source_status: sourceStatus,
                 app_status: targetAppStatus,
                 source_last_seen_at: now,
@@ -411,6 +434,14 @@ export class SyncService {
               },
               workspaceId
             );
+
+            // Preserve any note text rescued from sheet date columns without overwriting existing CRM notes
+            if (initialNotes && (!existingQuotation.internal_notes || !existingQuotation.internal_notes.includes(initialNotes))) {
+              const mergedNotes = existingQuotation.internal_notes
+                ? `${existingQuotation.internal_notes}\n${initialNotes}`
+                : initialNotes;
+              db.updateQuotationAppFields(existingQuotation.id, { internal_notes: mergedNotes }, workspaceId);
+            }
 
             if (!existingQuotation.location && inferredLocation) {
               db.updateQuotationAppFields(existingQuotation.id, { location: inferredLocation }, workspaceId);
@@ -495,6 +526,9 @@ export class SyncService {
           });
         }
       }
+
+      // Post-sync sanitization: deduplicate identical quotes/clients, repair truncated phones, never lose follow-ups/activities
+      db.sanitizeAndDeduplicateStore(workspaceId);
 
       // Determine final sync status
       let finalStatus: SyncRun['status'] = 'completed';

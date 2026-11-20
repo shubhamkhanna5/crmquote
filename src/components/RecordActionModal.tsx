@@ -21,6 +21,7 @@ import { getQuickScheduleDate, STAGE_OPTIONS } from '../utils/quotationActions';
 import { formatIndianCurrency } from '../../server/normalizer';
 import { useToast } from './Toast';
 import { formatDDMMYYYY } from '../utils/dateUtils';
+import { DateInputDDMMYYYY } from './DateInputDDMMYYYY';
 
 interface RecordActionModalProps {
   quotation: Quotation | null;
@@ -71,7 +72,9 @@ export const RecordActionModal: React.FC<RecordActionModalProps> = ({
     initialType === 'WhatsApp' ? 'Sent quotation/specs' : 'Spoke to client'
   );
   const [notes, setNotes] = useState('');
-  const [appStatus, setAppStatus] = useState<AppStatus>(quotation?.app_status || 'In Discussion');
+  const [appStatus, setAppStatus] = useState<AppStatus>(
+    !quotation?.app_status || quotation.app_status === 'New' ? 'Active' : quotation.app_status
+  );
   const [temperature, setTemperature] = useState<Temperature>(
     (quotation?.temperature || 'warm') as Temperature
   );
@@ -83,15 +86,17 @@ export const RecordActionModal: React.FC<RecordActionModalProps> = ({
   const [customTime, setCustomTime] = useState('10:30');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Close on Escape key (Request #14)
+  // Close on Escape key (capture phase)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [onClose]);
 
   if (!quotation) return null;
@@ -185,12 +190,12 @@ export const RecordActionModal: React.FC<RecordActionModalProps> = ({
           if (isGoogleCalendarConnected()) {
             const syncRes = await syncFollowUpToGoogleCalendar(newFup, quotation).catch(() => null);
             if (syncRes?.success) {
-              nextFupMsg = ` and next follow-up synced to Google Calendar (${scheduleDate})`;
+              nextFupMsg = ` and next follow-up synced to Google Calendar (${formatDDMMYYYY(scheduleDate)})`;
             } else {
-              nextFupMsg = ` and scheduled for ${scheduleDate}`;
+              nextFupMsg = ` and scheduled for ${formatDDMMYYYY(scheduleDate)}`;
             }
           } else {
-            nextFupMsg = ` and next follow-up scheduled for ${scheduleDate}`;
+            nextFupMsg = ` and next follow-up scheduled for ${formatDDMMYYYY(scheduleDate)}`;
           }
         }
 
@@ -210,8 +215,18 @@ export const RecordActionModal: React.FC<RecordActionModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/60 p-0 sm:p-4 backdrop-blur-xs overflow-y-auto">
-      <div className="relative w-full max-w-xl rounded-t-3xl sm:rounded-2xl border border-slate-200 bg-white shadow-2xl text-slate-800 my-0 sm:my-6 max-h-[92vh] flex flex-col animate-in slide-in-from-bottom-5 duration-200">
+    <div
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/60 p-0 sm:p-4 backdrop-blur-xs overflow-y-auto"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <div
+        className="relative w-full max-w-xl rounded-t-3xl sm:rounded-2xl border border-slate-200 bg-white shadow-2xl text-slate-800 my-0 sm:my-6 max-h-[92vh] flex flex-col animate-in slide-in-from-bottom-5 duration-200"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Mobile handle indicator */}
         <div className="sm:hidden mx-auto mt-2.5 h-1.5 w-12 rounded-full bg-slate-300 shrink-0" />
 
@@ -244,8 +259,13 @@ export const RecordActionModal: React.FC<RecordActionModalProps> = ({
 
           <button
             type="button"
-            onClick={onClose}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onClose();
+            }}
             className="rounded-lg p-2 text-slate-400 hover:bg-slate-100 hover:text-slate-600 transition"
+            aria-label="Close"
           >
             <X className="w-5 h-5" />
           </button>
@@ -510,20 +530,14 @@ export const RecordActionModal: React.FC<RecordActionModalProps> = ({
             </div>
 
             {nextActionOption === 'custom' && (
-              <div className="grid grid-cols-2 gap-2 pt-1 animate-in fade-in">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 animate-in fade-in">
                 <div>
-                  <label className="block text-[10px] text-slate-500 font-semibold mb-1">Date</label>
-                  <input
-                    type="date"
+                  <label className="block text-[10px] text-slate-500 font-semibold mb-1">Date (DD/MM/YYYY)</label>
+                  <DateInputDDMMYYYY
                     value={customDate}
-                    onChange={(e) => setCustomDate(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                    onChange={setCustomDate}
+                    required
                   />
-                  {customDate && (
-                    <span className="text-[10px] text-teal-700 font-mono mt-0.5 block">
-                      Target: {formatDDMMYYYY(customDate)}
-                    </span>
-                  )}
                 </div>
                 <div>
                   <label className="block text-[10px] text-slate-500 font-semibold mb-1">Time</label>
@@ -531,7 +545,7 @@ export const RecordActionModal: React.FC<RecordActionModalProps> = ({
                     type="time"
                     value={customTime}
                     onChange={(e) => setCustomTime(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                    className="w-full min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 focus:border-teal-600 focus:outline-none"
                   />
                 </div>
               </div>
@@ -543,8 +557,11 @@ export const RecordActionModal: React.FC<RecordActionModalProps> = ({
         <div className="sticky bottom-0 bg-white/95 backdrop-blur-md border-t border-slate-200 p-3 sm:p-4 flex items-center justify-end gap-2.5 shrink-0 z-20 shadow-lg rounded-b-3xl sm:rounded-b-2xl">
           <button
             type="button"
-            onClick={onClose}
-            disabled={isSubmitting}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onClose();
+            }}
             className="min-h-[46px] px-4 rounded-xl border border-slate-200 bg-white text-xs sm:text-sm font-semibold text-slate-600 hover:bg-slate-50 active:scale-95 transition"
           >
             Cancel

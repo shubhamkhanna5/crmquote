@@ -12,10 +12,10 @@ import {
 } from 'lucide-react';
 import { Client, Quotation, isTrialRecord, ActiveUser } from '../types';
 import { formatIndianCurrency } from '../../server/normalizer';
-import { parsePoolDimensions } from '../utils/poolUtils';
+import { formatPoolSize } from '../utils/poolUtils';
 import { getClientLocation } from '../utils/locationUtils';
 import { formatDDMMYYYY } from '../utils/dateUtils';
-import { generateWhatsAppUrl } from '../utils/quotationActions';
+import { generateWhatsAppUrl, isCallablePhone } from '../utils/quotationActions';
 
 interface ClientsViewProps {
   clients: Client[];
@@ -39,6 +39,19 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
   const [search, setSearch] = useState('');
   const [locationFilter, setLocationFilter] = useState('All');
   const [selectedClientId, setSelectedClientId] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (!selectedClientId) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setSelectedClientId(null);
+      }
+    };
+    window.addEventListener('keydown', handleEsc, true);
+    return () => window.removeEventListener('keydown', handleEsc, true);
+  }, [selectedClientId]);
 
   const validClients = useMemo(() => {
     return clients.filter((c) => !isTrialRecord(c.name, c.phone, c.contact_number_raw));
@@ -193,7 +206,9 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                         {client.name}
                       </h3>
                       <div className="flex items-center gap-2 mt-0.5">
-                        <p className="text-xs text-slate-600 font-medium">📞 {client.phone}</p>
+                        <p className="text-xs text-slate-600 font-medium">
+                          {isCallablePhone(client.phone) ? `📞 ${client.phone}` : 'No phone'}
+                        </p>
                         <span className="inline-flex items-center gap-0.5 text-[11px] text-cyan-700 font-medium">
                           <MapPin className="w-3 h-3 text-cyan-600 shrink-0" />
                           {clientLoc}
@@ -227,29 +242,37 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                 className="mt-4 pt-3 border-t border-slate-100 flex items-center gap-2"
                 onClick={(e) => e.stopPropagation()}
               >
-                <a
-                  href={`tel:${client.phone.replace(/\s+/g, '')}`}
-                  className="flex-1 min-h-[44px] flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 active:scale-95 touch-manipulation shadow-2xs transition"
-                >
-                  <Phone className="w-4 h-4 text-emerald-600" />
-                  <span>Call</span>
-                </a>
-                <a
-                  href={generateWhatsAppUrl(
-                    client.phone,
-                    client.name,
-                    quotes[0]?.pool_type,
-                    quotes[0]?.quotation_price,
-                    quotes[0]?.sender_name,
-                    activeUser
-                  )}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex-1 min-h-[44px] flex items-center justify-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 py-2.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 active:scale-95 touch-manipulation shadow-2xs transition"
-                >
-                  <MessageCircle className="w-4 h-4 text-emerald-600" />
-                  <span>WhatsApp</span>
-                </a>
+                {isCallablePhone(client.phone) ? (
+                  <>
+                    <a
+                      href={`tel:${client.phone.replace(/\s+/g, '')}`}
+                      className="flex-1 min-h-[44px] flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 active:scale-95 touch-manipulation shadow-2xs transition"
+                    >
+                      <Phone className="w-4 h-4 text-emerald-600" />
+                      <span>Call</span>
+                    </a>
+                    <a
+                      href={generateWhatsAppUrl(
+                        client.phone,
+                        client.name,
+                        quotes[0]?.pool_type,
+                        quotes[0]?.quotation_price,
+                        quotes[0]?.sender_name,
+                        activeUser
+                      )}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex-1 min-h-[44px] flex items-center justify-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 py-2.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 active:scale-95 touch-manipulation shadow-2xs transition"
+                    >
+                      <MessageCircle className="w-4 h-4 text-emerald-600" />
+                      <span>WhatsApp</span>
+                    </a>
+                  </>
+                ) : (
+                  <div className="flex-1 min-h-[44px] flex items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-xs font-medium text-slate-400">
+                    Missing Phone
+                  </div>
+                )}
                 {onOpenNewQuotation && (
                   <button
                     type="button"
@@ -269,16 +292,32 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
 
       {/* Client Quotation Details Modal */}
       {selectedClient && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs">
-          <div className="relative w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl text-slate-800 max-h-[85vh] overflow-y-auto space-y-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSelectedClientId(null);
+          }}
+        >
+          <div
+            className="relative w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl text-slate-800 max-h-[85vh] overflow-y-auto space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div>
                 <h3 className="text-base font-bold text-slate-900">{selectedClient.name}</h3>
-                <p className="text-xs text-slate-600 font-medium">📞 {selectedClient.phone}</p>
+                <p className="text-xs text-slate-600 font-medium">
+                  {isCallablePhone(selectedClient.phone) ? `📞 ${selectedClient.phone}` : 'Missing phone'}
+                </p>
               </div>
               <button
-                onClick={() => setSelectedClientId(null)}
+                type="button"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSelectedClientId(null);
+                }}
                 className="rounded-lg p-1.5 text-slate-400 hover:text-slate-600"
+                aria-label="Close"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -304,7 +343,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                         <span>{q.pool_type || 'Pool'}</span>
                         {q.pool_dimensions && (
                           <span className="inline-flex items-center gap-1 rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-900 border border-slate-300">
-                            📏 {parsePoolDimensions(q.pool_dimensions)?.formatted || q.pool_dimensions}
+                            📏 {formatPoolSize(q.pool_dimensions)}
                           </span>
                         )}
                       </p>

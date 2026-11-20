@@ -1,7 +1,7 @@
 import express from 'express';
 import { db, DEFAULT_WORKSPACE_ID } from './db';
 import { SyncService } from './syncService';
-import { formatIndianCurrency, isTrialRecord } from './normalizer';
+import { formatIndianCurrency, isTrialRecord, normalizeClientBaseName } from './normalizer';
 import { Quotation, FollowUp, AppStatus, Temperature, Priority } from './types';
 
 let hydrationPromise: Promise<any> | null = null;
@@ -90,31 +90,54 @@ export function createExpressApp() {
       const wonQuotations = quotations.filter((q) => q.app_status === 'Won');
       const lostQuotations = quotations.filter((q) => q.app_status === 'Lost' || q.app_status === 'Cancelled');
 
-      const activeQuotedValue = activeQuotations.reduce((sum, q) => sum + (q.quotation_price || 0), 0);
+      // Deduplicate active pipeline value by unique client (use latest active quotation per client so revisions don't inflate pipeline)
+      const latestActiveByClient = new Map<string, Quotation>();
+      for (const q of activeQuotations) {
+        const key = q.client_id || normalizeClientBaseName(q.client_name) || q.id;
+        const existing = latestActiveByClient.get(key);
+        if (!existing || (q.quotation_date || '') > (existing.quotation_date || '')) {
+          latestActiveByClient.set(key, q);
+        }
+      }
+      const uniqueActiveQuotes = Array.from(latestActiveByClient.values());
+
+      const activeQuotedValue = uniqueActiveQuotes.reduce((sum, q) => sum + (q.quotation_price || 0), 0);
       const wonQuotedValue = wonQuotations.reduce((sum, q) => sum + (q.quotation_price || 0), 0);
 
-      const hotValue = activeQuotations
+      const hotValue = uniqueActiveQuotes
         .filter((q) => q.temperature === 'hot')
         .reduce((sum, q) => sum + (q.quotation_price || 0), 0);
-      const warmValue = activeQuotations
+      const warmValue = uniqueActiveQuotes
         .filter((q) => q.temperature === 'warm')
         .reduce((sum, q) => sum + (q.quotation_price || 0), 0);
-      const coldValue = activeQuotations
+      const coldValue = uniqueActiveQuotes
         .filter((q) => q.temperature === 'cold')
         .reduce((sum, q) => sum + (q.quotation_price || 0), 0);
 
-      const overdueFollowups = followups.filter((f) => f.status === 'Overdue');
-      const dueTodayFollowups = followups.filter((f) => f.status === 'Due');
-      const upcomingFollowups = followups.filter((f) => f.status === 'Scheduled');
+      // Deduplicate active follow-ups per quotation so header/KPI counts always match
+      const todayStr = new Date().toISOString().split('T')[0];
+      const activeFupByQuote = new Map<string, FollowUp>();
+      for (const f of followups) {
+        if (!['Scheduled', 'Due', 'Overdue'].includes(f.status)) continue;
+        const existing = activeFupByQuote.get(f.quotation_id);
+        if (!existing) {
+          activeFupByQuote.set(f.quotation_id, f);
+        } else {
+          const fFut = f.scheduled_date > todayStr ? 1 : 0;
+          const eFut = existing.scheduled_date > todayStr ? 1 : 0;
+          if (fFut > eFut || (fFut === eFut && (f.updated_at || '') > (existing.updated_at || ''))) {
+            activeFupByQuote.set(f.quotation_id, f);
+          }
+        }
+      }
+      const dedupActiveFollowups = Array.from(activeFupByQuote.values());
+      const overdueFollowups = dedupActiveFollowups.filter((f) => f.status === 'Overdue');
+      const dueTodayFollowups = dedupActiveFollowups.filter((f) => f.status === 'Due');
+      const upcomingFollowups = dedupActiveFollowups.filter((f) => f.status === 'Scheduled');
 
       const quotationsWithNoNextAction = activeQuotations.filter((q) => {
-        const hasFutureFollowup = followups.some(
-          (f) =>
-            f.quotation_id === q.id &&
-            ['Scheduled', 'Due', 'Overdue'].includes(f.status)
-        );
+        const hasFutureFollowup = activeFupByQuote.has(q.id);
         if (hasFutureFollowup) return false;
-
         const hasActionTaken = followups.some(
           (f) => f.quotation_id === q.id && f.status === 'Completed'
         );
@@ -124,6 +147,7 @@ export function createExpressApp() {
       res.json({
         totalQuotations,
         activeCount: activeQuotations.length,
+        uniqueActiveClients: uniqueActiveQuotes.length,
         wonCount: wonQuotations.length,
         lostCount: lostQuotations.length,
         dueTodayCount: dueTodayFollowups.length,
@@ -135,9 +159,9 @@ export function createExpressApp() {
         formattedActiveValue: formatIndianCurrency(activeQuotedValue),
         formattedWonValue: formatIndianCurrency(wonQuotedValue),
         temperatureBreakdown: {
-          hot: { count: activeQuotations.filter((q) => q.temperature === 'hot').length, value: hotValue },
-          warm: { count: activeQuotations.filter((q) => q.temperature === 'warm').length, value: warmValue },
-          cold: { count: activeQuotations.filter((q) => q.temperature === 'cold').length, value: coldValue },
+          hot: { count: uniqueActiveQuotes.filter((q) => q.temperature === 'hot').length, value: hotValue },
+          warm: { count: uniqueActiveQuotes.filter((q) => q.temperature === 'warm').length, value: warmValue },
+          cold: { count: uniqueActiveQuotes.filter((q) => q.temperature === 'cold').length, value: coldValue },
         },
       });
     } catch (err: any) {
@@ -338,60 +362,33 @@ export function createExpressApp() {
     }
   });
 
-  // Record Direct Action on Quotation
-  apiRouter.post('/quotations/:id/action', (req, res) => {
+  // Record Direct Action on Quotation (uses db.logQuotationAction and awaits Supabase sync)
+  apiRouter.post('/quotations/:id/action', async (req, res) => {
     try {
       const { type, outcome, notes, app_status, temperature } = req.body;
-      const quote = db.getQuotationById(req.params.id, DEFAULT_WORKSPACE_ID);
-      if (!quote) {
-        return res.status(404).json({ error: 'Quotation not found' });
-      }
-
-      const updates: Partial<Quotation> = {};
-      if (app_status) updates.app_status = app_status;
-      if (temperature) updates.temperature = temperature;
-      if (outcome === 'Not interested') {
-        updates.app_status = 'Lost';
-        updates.temperature = 'cold';
-      }
-      if (notes) {
-        updates.internal_notes = quote.internal_notes
-          ? `${quote.internal_notes}\n[${type || 'Action'} - ${outcome || 'Logged'}]: ${notes}`
-          : `[${type || 'Action'} - ${outcome || 'Logged'}]: ${notes}`;
-      }
-
-      const updatedQuote = db.updateQuotation(req.params.id, updates, DEFAULT_WORKSPACE_ID);
-
-      const followup = db.createFollowUp(
+      const result = db.logQuotationAction(
+        req.params.id,
         {
-          quotation_id: quote.id,
-          scheduled_date: new Date().toISOString().split('T')[0],
-          scheduled_time: '10:30',
           type: type || 'Call',
+          outcome: outcome || 'Spoke to client',
           notes,
+          app_status,
+          temperature,
         },
         DEFAULT_WORKSPACE_ID
       );
 
-      followup.status = 'Completed';
-      followup.outcome = outcome || 'Spoke to client';
-      followup.completed_at = new Date().toISOString();
+      // Await Supabase persistence so activities & completed actions are NEVER lost on serverless/reload
+      const recentActs = db.getActivitiesByQuotationId(req.params.id, DEFAULT_WORKSPACE_ID).slice(0, 3);
+      await Promise.allSettled([
+        db.syncFollowUpToSupabase(result.followup),
+        db.syncQuotationToSupabase(result.quotation),
+        ...recentActs.map((a) => db.syncActivityToSupabase(a)),
+      ]);
 
-      db.addActivity({
-        workspace_id: DEFAULT_WORKSPACE_ID,
-        quotation_id: quote.id,
-        activity_type: 'followup_completed',
-        description: `Action logged: ${type || 'Action'} — ${outcome || 'Completed'}${notes ? ` ("${notes}")` : ''}`,
-        metadata: {
-          type,
-          outcome,
-          notes,
-        },
-      });
-
-      res.json({ followup, quotation: updatedQuote });
+      res.json({ followup: result.followup, quotation: result.quotation });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(err.message === 'Quotation not found' ? 404 : 500).json({ error: err.message });
     }
   });
 
@@ -513,8 +510,8 @@ export function createExpressApp() {
     }
   });
 
-  // Complete Follow-up (PRD Section 42 & 43)
-  const handleFollowupComplete = (req: express.Request, res: express.Response) => {
+  // Complete Follow-up (PRD Section 42 & 43) — awaits Supabase persistence for reliability
+  const handleFollowupComplete = async (req: express.Request, res: express.Response) => {
     try {
       const {
         outcome,
@@ -522,7 +519,6 @@ export function createExpressApp() {
         next_followup_date,
         next_followup_time,
         next_followup_type,
-        next_followup_notes,
         temperature,
         app_status,
       } = req.body;
@@ -555,14 +551,36 @@ export function createExpressApp() {
 
       const finalTemp = outcome === 'Not interested' ? 'cold' : temperature;
       const finalStatus = outcome === 'Not interested' ? 'Lost' : app_status;
-      if (finalTemp || finalStatus) {
-        const quoteId = result?.completed?.quotation_id;
-        if (quoteId) {
-          db.updateQuotation(quoteId, { temperature: finalTemp, app_status: finalStatus }, DEFAULT_WORKSPACE_ID);
-        }
+      const quoteId = result?.completed?.quotation_id;
+      let updatedQuote: Quotation | null = null;
+      if (quoteId && (finalTemp || finalStatus)) {
+        updatedQuote = db.updateQuotation(
+          quoteId,
+          { temperature: finalTemp, app_status: finalStatus },
+          DEFAULT_WORKSPACE_ID
+        );
+      } else if (quoteId) {
+        updatedQuote = db.getQuotationById(quoteId, DEFAULT_WORKSPACE_ID);
       }
 
-      res.json({ success: true, followup: result.completed, nextFollowup: result.nextFollowup });
+      // Await Supabase sync so completed follow-ups, next schedules, and activity logs NEVER get wiped
+      const syncTasks: Promise<any>[] = [db.syncFollowUpToSupabase(result.completed)];
+      if (result.nextFollowup) syncTasks.push(db.syncFollowUpToSupabase(result.nextFollowup));
+      if (updatedQuote) syncTasks.push(db.syncQuotationToSupabase(updatedQuote));
+      if (quoteId) {
+        const recentActs = db.getActivitiesByQuotationId(quoteId, DEFAULT_WORKSPACE_ID).slice(0, 4);
+        for (const act of recentActs) {
+          syncTasks.push(db.syncActivityToSupabase(act));
+        }
+      }
+      await Promise.allSettled(syncTasks);
+
+      res.json({
+        success: true,
+        completed: result.completed,
+        followup: result.completed,
+        nextFollowup: result.nextFollowup,
+      });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
@@ -811,24 +829,30 @@ export function createExpressApp() {
     }
   });
 
-  apiRouter.patch('/settings', (req, res) => {
+  const handleUpdateSettings = (req: express.Request, res: express.Response) => {
     try {
-      const { sheet_id, sheet_gid, auto_sync_interval, followup_days, default_time } = req.body;
+      const { sheet_id, sheet_gid, auto_sync_interval, followup_days, default_time, supabase_url, supabase_key } = req.body;
+      if (supabase_url && supabase_key) {
+        db.initSupabase(supabase_url, supabase_key);
+      }
       const updated = db.updateSettings(
         DEFAULT_WORKSPACE_ID,
         {
-          sheet_id,
-          sheet_gid,
-          auto_sync_interval,
-          followup_days,
-          default_time,
+          ...(sheet_id !== undefined ? { sheet_id } : {}),
+          ...(sheet_gid !== undefined ? { sheet_gid } : {}),
+          ...(auto_sync_interval !== undefined ? { auto_sync_interval } : {}),
+          ...(followup_days !== undefined ? { followup_days } : {}),
+          ...(default_time !== undefined ? { default_time } : {}),
         }
       );
-      res.json(updated);
+      res.json({ settings: updated, supabase: db.getSupabaseStatus() });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
-  });
+  };
+
+  apiRouter.patch('/settings', handleUpdateSettings);
+  apiRouter.put('/settings', handleUpdateSettings);
 
   // Supabase Manual Sync & Reconnect Endpoints
   apiRouter.post('/supabase/connect', (req, res) => {

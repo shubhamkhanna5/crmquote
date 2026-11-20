@@ -2,6 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { PlusCircle, X } from 'lucide-react';
 import { Quotation, FollowUpType } from '../types';
 import { formatIndianCurrency } from '../../server/normalizer';
+import { formatPoolSize } from '../utils/poolUtils';
+import { DateInputDDMMYYYY } from './DateInputDDMMYYYY';
 import { useToast } from './Toast';
 
 interface NewFollowUpModalProps {
@@ -37,15 +39,17 @@ export const NewFollowUpModal: React.FC<NewFollowUpModalProps> = ({
   const [notes, setNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Close on Escape key (Request #14)
+  // Close on Escape key (capture phase)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [onClose]);
 
   const selectedQuote = quotations.find((q) => q.id === quotationId);
@@ -71,8 +75,18 @@ export const NewFollowUpModal: React.FC<NewFollowUpModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs">
-      <div className="relative w-full max-w-md rounded-2xl border border-slate-200 bg-white shadow-2xl text-slate-800">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <div
+        className="relative w-full max-w-md rounded-2xl border border-slate-200 bg-white shadow-2xl text-slate-800"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="flex items-center justify-between border-b border-slate-100 p-4 sm:p-5">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-cyan-50 text-cyan-700 border border-cyan-100">
@@ -84,8 +98,14 @@ export const NewFollowUpModal: React.FC<NewFollowUpModalProps> = ({
             </div>
           </div>
           <button
-            onClick={onClose}
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onClose();
+            }}
             className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 transition"
+            aria-label="Close"
           >
             <X className="w-5 h-5" />
           </button>
@@ -113,10 +133,11 @@ export const NewFollowUpModal: React.FC<NewFollowUpModalProps> = ({
           {selectedQuote && (
             <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs space-y-1">
               <p className="font-semibold text-slate-800">
-                {selectedQuote.client_name} · 📞 {selectedQuote.contact_number}
+                {selectedQuote.client_name} · 📞 {selectedQuote.contact_number || 'Missing phone'}
               </p>
               <p className="text-[11px] text-slate-500">
-                Specs: {selectedQuote.pool_type} ({selectedQuote.pool_dimensions}) · Status:{' '}
+                Specs: {selectedQuote.pool_type || 'Pool'}
+                {selectedQuote.pool_dimensions ? ` (${formatPoolSize(selectedQuote.pool_dimensions)})` : ''} · Stage:{' '}
                 <span className="font-medium text-slate-700">{selectedQuote.app_status}</span>
               </p>
             </div>
@@ -148,13 +169,11 @@ export const NewFollowUpModal: React.FC<NewFollowUpModalProps> = ({
           {/* Date & Time */}
           <div className="grid grid-cols-2 gap-2">
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Date</label>
-              <input
-                type="date"
+              <label className="block text-xs font-medium text-slate-600 mb-1">Date (DD/MM/YYYY)</label>
+              <DateInputDDMMYYYY
                 value={date}
-                onChange={(e) => setDate(e.target.value)}
+                onChange={setDate}
                 required
-                className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 focus:border-cyan-600 focus:outline-none shadow-xs"
               />
             </div>
             <div>
@@ -186,7 +205,11 @@ export const NewFollowUpModal: React.FC<NewFollowUpModalProps> = ({
           <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
             <button
               type="button"
-              onClick={onClose}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onClose();
+              }}
               className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 shadow-xs"
             >
               Cancel

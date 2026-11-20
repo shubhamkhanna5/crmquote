@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { RotateCw, X } from 'lucide-react';
 import { FollowUp } from '../types';
 import { formatDDMMYYYY } from '../utils/dateUtils';
+import { DateInputDDMMYYYY } from './DateInputDDMMYYYY';
 import { useToast } from './Toast';
 
 interface RescheduleModalProps {
@@ -29,15 +30,17 @@ export const RescheduleModal: React.FC<RescheduleModalProps> = ({
   const [time, setTime] = useState(followup?.scheduled_time || '10:30');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Close on Escape key (Request #14)
+  // Close on Escape key (capture phase)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [onClose]);
 
   if (!followup) return null;
@@ -60,8 +63,18 @@ export const RescheduleModal: React.FC<RescheduleModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 sm:p-4 backdrop-blur-xs">
-      <div className="relative w-full max-w-md rounded-t-3xl sm:rounded-2xl border border-slate-200 bg-white shadow-2xl text-slate-800 my-0 sm:my-8 animate-in slide-in-from-bottom-6 sm:slide-in-from-bottom-0 duration-200">
+    <div
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 sm:p-4 backdrop-blur-xs"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <div
+        className="relative w-full max-w-md rounded-t-3xl sm:rounded-2xl border border-slate-200 bg-white shadow-2xl text-slate-800 my-0 sm:my-8 animate-in slide-in-from-bottom-6 sm:slide-in-from-bottom-0 duration-200"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Mobile handle indicator */}
         <div className="sm:hidden mx-auto mt-2 h-1.5 w-12 rounded-full bg-slate-200 shrink-0" />
 
@@ -79,8 +92,13 @@ export const RescheduleModal: React.FC<RescheduleModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onClose();
+            }}
             className="flex h-9 w-9 items-center justify-center rounded-xl text-slate-400 hover:bg-slate-100 hover:text-slate-600 transition"
+            aria-label="Close"
           >
             <X className="w-5 h-5" />
           </button>
@@ -130,19 +148,13 @@ export const RescheduleModal: React.FC<RescheduleModalProps> = ({
           {option === 'custom' && (
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">
-                Custom Date
+                Custom Date (DD/MM/YYYY)
               </label>
-              <input
-                type="date"
+              <DateInputDDMMYYYY
                 value={customDate}
-                onChange={(e) => setCustomDate(e.target.value)}
-                className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 focus:border-cyan-600 focus:outline-none shadow-xs"
+                onChange={setCustomDate}
+                required
               />
-              {customDate && (
-                <span className="text-[10px] text-cyan-700 font-mono mt-0.5 block">
-                  Target: {formatDDMMYYYY(customDate)}
-                </span>
-              )}
             </div>
           )}
 
@@ -161,7 +173,11 @@ export const RescheduleModal: React.FC<RescheduleModalProps> = ({
           <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
             <button
               type="button"
-              onClick={onClose}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onClose();
+              }}
               className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs sm:text-sm font-medium text-slate-600 hover:bg-slate-50 transition shadow-xs"
             >
               Cancel
