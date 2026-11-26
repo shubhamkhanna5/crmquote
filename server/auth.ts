@@ -36,6 +36,7 @@ function readSession(req: Request): Session | null {
     return s.exp > Date.now() && (s.user === 'Pranjal' || s.user === 'Shubham') ? s : null;
   } catch { return null; }
 }
+export const hasValidSession = (req: Request) => !!readSession(req);
 const csrfFor = (s: Session) => sign('csrf.' + s.sid);
 
 // login rate limit: 5 failures / 15 min per ip+user. In-memory (per serverless instance;
