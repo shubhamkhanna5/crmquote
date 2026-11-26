@@ -1,5 +1,5 @@
 import express from 'express';
-import { installAuth, makeRequireAuth } from './auth';
+import { installAuth, makeRequireAuth, hasValidSession } from './auth';
 import { db, DEFAULT_WORKSPACE_ID } from './db';
 import { SyncService } from './syncService';
 import { formatIndianCurrency, isTrialRecord, normalizeClientBaseName } from './normalizer';
@@ -37,6 +37,8 @@ export function createExpressApp() {
   });
   app.use(async (req, res, next) => {
     try {
+      // Only hydrate for authenticated requests (unauthenticated calls must not trigger backend work)
+      if (!hasValidSession(req)) return next();
       if (db.getQuotations(DEFAULT_WORKSPACE_ID).length === 0) {
         await ensureDataReady();
       }
