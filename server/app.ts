@@ -1,4 +1,5 @@
 import express from 'express';
+import { installAuth, makeRequireAuth } from './auth';
 import { db, DEFAULT_WORKSPACE_ID } from './db';
 import { SyncService } from './syncService';
 import { formatIndianCurrency, isTrialRecord, normalizeClientBaseName } from './normalizer';
@@ -47,6 +48,16 @@ export function createExpressApp() {
 
   // Create API router that works regardless of whether requests have /api prefix or not
   const apiRouter = express.Router();
+
+  // AUTH (branch): login routes, then auth middleware before every other route.
+  installAuth(apiRouter);
+  apiRouter.use(makeRequireAuth({
+    quotationSender: (id) => db.getQuotationById(id, DEFAULT_WORKSPACE_ID)?.sender_name,
+    followupSender: (id) => {
+      const f: any = (db.getFollowUps(DEFAULT_WORKSPACE_ID) as any[]).find((x) => x.id === id);
+      return f?.quotation?.sender_name ?? (f && db.getQuotationById(f.quotation_id, DEFAULT_WORKSPACE_ID)?.sender_name);
+    },
+  }));
 
   // Health & System Status
   apiRouter.get('/health', (req, res) => {
