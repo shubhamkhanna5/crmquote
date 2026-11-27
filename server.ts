@@ -43,7 +43,7 @@ export async function startServer() {
         console.log('[Startup] Supabase hydration successful. Data synchronized with Supabase.');
       } else {
         const existing = db.getQuotations(DEFAULT_WORKSPACE_ID);
-        if (existing.length === 0) {
+        if (existing.length === 0 && !db.getSupabaseStatus().connected) {
           console.log('[Initial Sync] Zero quotations found in store, performing initial sync from Google Sheet...');
           await SyncService.runSync({ workspaceId: DEFAULT_WORKSPACE_ID });
           console.log('[Initial Sync] Completed successfully.');
