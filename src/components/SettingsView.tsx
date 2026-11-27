@@ -265,7 +265,7 @@ CREATE TABLE IF NOT EXISTS public.followups (
     <div className="space-y-6 pb-mobile-nav md:pb-8 max-w-4xl">
       {/* Header */}
       <div>
-        <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-white">
+        <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
           Settings & Synchronization
         </h1>
         <p className="text-xs sm:text-sm text-slate-400">
@@ -452,6 +452,9 @@ CREATE TABLE IF NOT EXISTS public.followups (
                 <option value="1h">Every 1 hour</option>
                 <option value="4h">Every 4 hours</option>
               </select>
+              <p id="auto-sync-truth-note" className="mt-1 text-[11px] text-amber-400">
+                This app does not run an automatic sync timer from this setting, whatever it is set to. Use Sync Now to pull from Google Sheets.
+              </p>
             </div>
 
             <div>
