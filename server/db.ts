@@ -34,6 +34,12 @@ const DATA_DIR = process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME
   : path.join(process.cwd(), '.data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 
+/** Deterministic UUID from parts, so a retry/other instance derives the same primary key (atomic idempotency). */
+export function detId(...parts: string[]): string {
+  const h = crypto.createHash('sha1').update(parts.join('|')).digest('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
 export const DEFAULT_WORKSPACE_ID = '00000000-0000-0000-0000-000000000001';
 
 interface DBStore {
@@ -47,24 +53,37 @@ interface DBStore {
   calendar_events: CalendarEvent[];
 }
 
-class Database {
+export class Database {
   private store: DBStore;
   private supabase: SupabaseClient | null = null;
   public isSupabaseConnected = false;
 
-  constructor() {
+  private dataDir = DATA_DIR;
+  private dbFile = DB_FILE;
+  private suppressRemote = false;
+
+  constructor(opts?: { dataDir?: string; supabase?: any }) {
+    if (opts?.dataDir) {
+      this.dataDir = opts.dataDir;
+      this.dbFile = path.join(opts.dataDir, 'db.json');
+    }
     this.store = this.loadStore();
-    this.initSupabase();
+    if (opts?.supabase) {
+      this.supabase = opts.supabase;
+      this.isSupabaseConnected = true;
+    } else {
+      this.initSupabase();
+    }
     this.sanitizeAndDeduplicateStore(DEFAULT_WORKSPACE_ID);
   }
 
   private loadStore(): DBStore {
     try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
+      if (!fs.existsSync(this.dataDir)) {
+        fs.mkdirSync(this.dataDir, { recursive: true });
       }
-      if (fs.existsSync(DB_FILE)) {
-        const data = fs.readFileSync(DB_FILE, 'utf-8');
+      if (fs.existsSync(this.dbFile)) {
+        const data = fs.readFileSync(this.dbFile, 'utf-8');
         const store: DBStore = JSON.parse(data);
         // Automatically purge any trial records ("Valued Client" or "9650081896")
         const trialQuoteIds = new Set(
@@ -257,10 +276,10 @@ class Database {
 
   private saveStore(storeToSave?: DBStore) {
     try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
+      if (!fs.existsSync(this.dataDir)) {
+        fs.mkdirSync(this.dataDir, { recursive: true });
       }
-      fs.writeFileSync(DB_FILE, JSON.stringify(storeToSave || this.store, null, 2), 'utf-8');
+      fs.writeFileSync(this.dbFile, JSON.stringify(storeToSave || this.store, null, 2), 'utf-8');
     } catch (e) {
       console.error('Failed to write database file:', e);
     }
@@ -313,6 +332,7 @@ class Database {
   }
 
   public async syncQuotationToSupabase(q: Quotation) {
+    if (this.suppressRemote) return;
     if (!this.supabase || !this.isSupabaseConnected) return;
     try {
       await this.ensureWorkspaceInSupabase(q.workspace_id);
@@ -373,6 +393,7 @@ class Database {
   }
 
   public async syncFollowUpToSupabase(f: FollowUp) {
+    if (this.suppressRemote) return;
     if (!this.supabase || !this.isSupabaseConnected) return;
     try {
       await this.ensureWorkspaceInSupabase(f.workspace_id);
@@ -442,6 +463,7 @@ class Database {
   }
 
   public async syncActivityToSupabase(a: Activity) {
+    if (this.suppressRemote) return;
     if (!this.supabase || !this.isSupabaseConnected) return;
     try {
       await this.ensureWorkspaceInSupabase(a.workspace_id);
@@ -1702,6 +1724,231 @@ class Database {
     return quote;
   }
 
+  // ===== Durable (Supabase-authoritative) follow-up operations =====
+  private static readonly OPEN = ['Scheduled', 'Due', 'Overdue'];
+  private static readonly TERMINAL = ['Completed', 'Cancelled', 'Rescheduled'];
+
+  private async strictUpsert(table: string, rows: any, ignoreDuplicates = false) {
+    if (!this.supabase) return [];
+    await this.ensureWorkspaceInSupabase(DEFAULT_WORKSPACE_ID);
+    let lastErr: any = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const { data, error } = await this.supabase
+        .from(table)
+        .upsert(rows, { onConflict: 'id', ignoreDuplicates })
+        .select();
+      if (!error) return data || [];
+      lastErr = error;
+    }
+    throw new Error(`Supabase write to ${table} failed: ${lastErr?.message || lastErr}`);
+  }
+
+  private cleanFollowUpRow(f: FollowUp) {
+    return {
+      id: f.id,
+      workspace_id: f.workspace_id,
+      quotation_id: f.quotation_id,
+      scheduled_date: f.scheduled_date,
+      scheduled_time: f.scheduled_time || '10:30',
+      type: f.type || 'Call',
+      status: f.status || 'Scheduled',
+      notes: f.notes || null,
+      completed_at: f.completed_at || null,
+      outcome: f.outcome || null,
+      created_at: f.created_at,
+      updated_at: f.updated_at,
+    };
+  }
+
+  /** Pull this quotation's rows from Supabase (the source of truth) into the local cache before acting. */
+  public async refreshQuotationFromRemote(quotationId: string): Promise<void> {
+    if (!this.supabase || !this.isSupabaseConnected) return;
+    const [fRes, aRes, qRes] = await Promise.all([
+      this.supabase.from('followups').select('*').eq('quotation_id', quotationId),
+      this.supabase.from('activities').select('*').eq('quotation_id', quotationId),
+      this.supabase.from('quotations').select('*').eq('id', quotationId),
+    ]);
+    if (fRes.error || aRes.error || qRes.error) {
+      throw new Error('Could not read current state from Supabase: ' + (fRes.error || aRes.error || qRes.error)?.message);
+    }
+    for (const rf of (fRes.data as FollowUp[]) || []) {
+      const idx = this.store.followups.findIndex((f) => f.id === rf.id);
+      if (idx < 0) {
+        this.store.followups.push(rf);
+        continue;
+      }
+      const lf = this.store.followups[idx];
+      const remoteTerminal = Database.TERMINAL.includes(rf.status) && Database.OPEN.includes(lf.status);
+      if (remoteTerminal || (rf.updated_at || '') >= (lf.updated_at || '')) {
+        this.store.followups[idx] = { ...lf, ...rf };
+      }
+    }
+    for (const ra of (aRes.data as Activity[]) || []) {
+      if (!this.store.activities.some((a) => a.id === ra.id)) this.store.activities.push(ra);
+    }
+    const rq = ((qRes.data as Quotation[]) || [])[0];
+    if (rq) {
+      const idx = this.store.quotations.findIndex((q) => q.id === rq.id);
+      if (idx < 0) this.store.quotations.push(rq);
+      else if ((rq.updated_at || '') >= (this.store.quotations[idx].updated_at || '')) {
+        this.store.quotations[idx] = { ...this.store.quotations[idx], ...rq };
+      }
+    }
+    this.saveStore();
+  }
+
+  /**
+   * Create a follow-up once. The id is derived from (quote, date, time, type, how many such rows already exist),
+   * so concurrent or retried requests on any instance compute the same primary key and collapse into one row.
+   */
+  public async createFollowUpDurable(
+    data: { quotation_id: string; scheduled_date: string; scheduled_time?: string; type?: FollowUpType; notes?: string | null },
+    workspaceId = DEFAULT_WORKSPACE_ID
+  ): Promise<FollowUp> {
+    if (!this.supabase || !this.isSupabaseConnected) return this.createFollowUp(data, workspaceId);
+    await this.refreshQuotationFromRemote(data.quotation_id);
+    const time = data.scheduled_time || '10:30';
+    const type = data.type || 'Call';
+    const same = this.store.followups.filter(
+      (f) =>
+        f.workspace_id === workspaceId &&
+        f.quotation_id === data.quotation_id &&
+        f.scheduled_date === data.scheduled_date &&
+        (f.scheduled_time || '10:30') === time &&
+        (f.type || 'Call') === type
+    );
+    const open = same.find((f) => Database.OPEN.includes(f.status));
+    if (open) return open;
+    const id = detId('fu', workspaceId, data.quotation_id, data.scheduled_date, time, type, String(same.length));
+    this.suppressRemote = true;
+    let created: FollowUp;
+    try {
+      created = this.createFollowUp(data, workspaceId, id);
+    } finally {
+      this.suppressRemote = false;
+    }
+    await this.strictUpsert('followups', this.cleanFollowUpRow(created), true);
+    const act = this.store.activities.find((a) => a.id === detId(id, 'created'));
+    if (act) {
+      await this.strictUpsert(
+        'activities',
+        { id: act.id, workspace_id: act.workspace_id, quotation_id: act.quotation_id || null, activity_type: act.activity_type, description: act.description, metadata: act.metadata || null, created_at: act.created_at },
+        true
+      );
+    }
+    // Read back: what Supabase holds is the answer.
+    const { data: rb, error } = await this.supabase.from('followups').select('*').eq('id', id);
+    if (error || !rb || rb.length === 0) throw new Error('Follow-up was not saved (readback failed)');
+    return rb[0] as FollowUp;
+  }
+
+  /**
+   * Complete a follow-up exactly once. The claim is a conditional UPDATE (only while still open) in Supabase,
+   * so two instances or a retry cannot both win. Derived rows (next follow-up, history) use deterministic ids.
+   */
+  public async completeFollowUpDurable(
+    followupId: string,
+    data: Parameters<Database['completeFollowUp']>[1],
+    workspaceId = DEFAULT_WORKSPACE_ID
+  ): Promise<{ completed: FollowUp; nextFollowup: FollowUp | null; alreadyCompleted?: boolean }> {
+    if (!this.supabase || !this.isSupabaseConnected) return this.completeFollowUp(followupId, data, workspaceId);
+
+    const { data: pre, error: preErr } = await this.supabase.from('followups').select('*').eq('id', followupId);
+    if (preErr) throw new Error('Could not read follow-up from Supabase: ' + preErr.message);
+    const remote = (pre as FollowUp[] | null)?.[0];
+    if (!remote) throw new Error('Follow-up not found');
+    await this.refreshQuotationFromRemote(remote.quotation_id);
+
+    const nextId = detId(followupId, 'next');
+    const recent = (iso?: string | null) => !!iso && Date.now() - new Date(iso).getTime() < 10 * 60 * 1000;
+    const heal = remote.status === 'Completed' && remote.outcome === data.outcome && recent(remote.completed_at);
+
+    if (remote.status !== 'Completed' || heal) {
+      // Compute locally with deterministic ids, without touching the remote from inside.
+      const local = this.store.followups.find((f) => f.id === followupId)!;
+      const snapshot = JSON.parse(JSON.stringify(local));
+      if (heal) local.status = 'Scheduled'; // replay derived rows only; the claim below is skipped
+      this.suppressRemote = true;
+      let result: { completed: FollowUp; nextFollowup: FollowUp | null };
+      try {
+        result = this.completeFollowUp(followupId, data, workspaceId);
+      } finally {
+        this.suppressRemote = false;
+      }
+      if (heal) Object.assign(local, snapshot);
+
+      let won = heal;
+      if (!heal) {
+        const c = result.completed;
+        const { data: claimed, error } = await this.supabase
+          .from('followups')
+          .update({ status: 'Completed', outcome: c.outcome || null, notes: c.notes || null, completed_at: c.completed_at || null, updated_at: c.updated_at })
+          .eq('id', followupId)
+          .in('status', Database.OPEN)
+          .select();
+        if (error) throw new Error('Supabase write failed: ' + error.message);
+        won = !!claimed && claimed.length > 0;
+      }
+
+      if (won) {
+        const derived: Promise<any>[] = [];
+        if (result.nextFollowup) derived.push(this.strictUpsert('followups', this.cleanFollowUpRow(result.nextFollowup), true));
+        const quoteId = result.completed.quotation_id;
+        const acts = this.store.activities.filter(
+          (a) => a.id === detId(followupId, 'completed') || a.id === detId(followupId, 'stage') || a.id === detId(nextId, 'created')
+        );
+        if (acts.length) {
+          derived.push(
+            this.strictUpsert(
+              'activities',
+              acts.map((a) => ({ id: a.id, workspace_id: a.workspace_id, quotation_id: a.quotation_id || null, activity_type: a.activity_type, description: a.description, metadata: a.metadata || null, created_at: a.created_at })),
+              true
+            )
+          );
+        }
+        const quote = this.store.quotations.find((q) => q.id === quoteId);
+        if (quote) derived.push(this.syncQuotationToSupabaseStrict(quote));
+        // other open follow-ups of this quote closed by the completion
+        const others = this.store.followups.filter(
+          (f) => f.quotation_id === quoteId && f.id !== followupId && f.id !== nextId && f.status === 'Completed' && f.completed_at === result.completed.completed_at
+        );
+        for (const o of others) {
+          derived.push(
+            Promise.resolve(
+              this.supabase
+                .from('followups')
+                .update({ status: 'Completed', outcome: o.outcome || null, completed_at: o.completed_at || null, updated_at: o.updated_at })
+                .eq('id', o.id)
+                .in('status', Database.OPEN)
+                .select()
+            ).then((r: any) => {
+              if (r.error) throw new Error('Supabase write failed: ' + r.error.message);
+            })
+          );
+        }
+        await Promise.all(derived);
+        this.saveStore();
+        return { completed: result.completed, nextFollowup: result.nextFollowup };
+      }
+    }
+
+    // Lost the race, or a plain retry: report what Supabase holds; write nothing.
+    await this.refreshQuotationFromRemote(remote.quotation_id);
+    const done = this.store.followups.find((f) => f.id === followupId)!;
+    const next = this.store.followups.find((f) => f.id === nextId) || null;
+    return { completed: done, nextFollowup: next, alreadyCompleted: true };
+  }
+
+  private async syncQuotationToSupabaseStrict(q: Quotation) {
+    const before = this.suppressRemote;
+    this.suppressRemote = false;
+    try {
+      await this.syncQuotationToSupabase(q);
+    } finally {
+      this.suppressRemote = before;
+    }
+  }
+
   // --- Follow-ups ---
   public cleanUpDuplicateFollowUps(workspaceId = DEFAULT_WORKSPACE_ID) {
     const today = new Date().toISOString().split('T')[0];
@@ -1856,11 +2103,25 @@ class Database {
       type?: FollowUpType;
       notes?: string | null;
     },
-    workspaceId = DEFAULT_WORKSPACE_ID
+    workspaceId = DEFAULT_WORKSPACE_ID,
+    fixedId?: string
   ): FollowUp {
     const now = new Date().toISOString();
     const today = now.split('T')[0];
     const scheduledDate = data.scheduled_date;
+    // Idempotency: an identical open follow-up (same quote/date/time/type) is returned, never duplicated.
+    const dupe = this.store.followups.find(
+      (f) =>
+        f.workspace_id === workspaceId &&
+        f.quotation_id === data.quotation_id &&
+        f.scheduled_date === scheduledDate &&
+        (f.scheduled_time || '10:30') === (data.scheduled_time || '10:30') &&
+        (f.type || 'Call') === (data.type || 'Call') &&
+        ['Scheduled', 'Due', 'Overdue'].includes(f.status)
+    );
+    if (dupe) return dupe;
+    const fixed = fixedId ? this.store.followups.find((f) => f.id === fixedId) : undefined;
+    if (fixed) return fixed;
     let status: FollowUp['status'] = 'Scheduled';
     if (scheduledDate < today) status = 'Overdue';
     else if (scheduledDate === today) status = 'Due';
@@ -1889,7 +2150,7 @@ class Database {
     }
 
     const followup: FollowUp = {
-      id: crypto.randomUUID(),
+      id: fixedId || crypto.randomUUID(),
       workspace_id: workspaceId,
       quotation_id: data.quotation_id,
       scheduled_date: scheduledDate,
@@ -1911,7 +2172,8 @@ class Database {
       activity_type: 'followup_created',
       description: `Follow-up scheduled for ${followup.scheduled_date} at ${followup.scheduled_time} (${followup.type})`,
       metadata: { followup_id: followup.id, date: followup.scheduled_date, type: followup.type },
-    });
+      id: fixedId ? detId(fixedId, 'created') : undefined,
+    } as any);
 
     return followup;
   }
@@ -1934,6 +2196,17 @@ class Database {
       (f) => f.id === followupId && f.workspace_id === workspaceId
     );
     if (!followup) throw new Error('Follow-up not found');
+
+    // Idempotency: a retried/duplicate completion must not add history or schedule another follow-up.
+    if (followup.status === 'Completed') {
+      return {
+        completed: {
+          ...followup,
+          calendar_event: this.getCalendarEventByFollowUpId(followup.id, workspaceId),
+        },
+        nextFollowup: null,
+      };
+    }
 
     const now = new Date().toISOString();
     followup.status = 'Completed';
@@ -1967,7 +2240,8 @@ class Database {
         outcome: data.outcome,
         notes: data.notes,
       },
-    });
+      id: detId(followup.id, 'completed'),
+    } as any);
 
     let nextFollowup: FollowUp | null = null;
 
@@ -1995,7 +2269,8 @@ class Database {
           type: data.nextAction.followupType || followup.type,
           notes: data.notes ? `Follow-up after outcome: ${data.outcome}` : undefined,
         },
-        workspaceId
+        workspaceId,
+        detId(followup.id, 'next')
       );
     }
 
@@ -2011,7 +2286,8 @@ class Database {
           activity_type: 'status_changed',
           description: `Pipeline stage auto-advanced: ${oldStatus} → ${autoStage}`,
           metadata: { old: oldStatus, new: autoStage, trigger: data.outcome },
-        });
+          id: detId(followup.id, 'stage'),
+        } as any);
       }
       if (data.outcome === 'Not interested') {
         quote.temperature = 'cold';
@@ -2273,10 +2549,14 @@ class Database {
   }
 
   // --- Activities ---
-  public addActivity(activity: Omit<Activity, 'id' | 'created_at'>): Activity {
+  public addActivity(activity: Omit<Activity, 'id' | 'created_at'> & { id?: string }): Activity {
+    if (activity.id) {
+      const existing = this.store.activities.find((x) => x.id === activity.id);
+      if (existing) return existing;
+    }
     const act: Activity = {
       ...activity,
-      id: crypto.randomUUID(),
+      id: activity.id || crypto.randomUUID(),
       created_at: new Date().toISOString(),
     };
     this.store.activities.push(act);
