@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   AlertTriangle,
   ArrowUpDown,
@@ -41,6 +41,7 @@ import {
 import { UnifiedLeadCard } from './UnifiedLeadCard';
 import { formatDDMMYYYY } from '../utils/dateUtils';
 import { computeQuotationPriority } from '../utils/priorityUtils';
+import { semanticRank, startSemanticModelDownload, onSemanticState, getSemanticState, SemanticState } from '../utils/localSemantic';
 
 interface QuotationsViewProps {
   quotations: Quotation[];
@@ -70,6 +71,17 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
   isRefreshing,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  // On-device "similar by meaning" suggestions (separate from exact search; never writes data).
+  const [semState, setSemState] = useState<SemanticState>(getSemanticState());
+  const [similar, setSimilar] = useState<{ id: string; score: number }[]>([]);
+  const searchSeq = useRef(0);
+  useEffect(() => {
+    const off = onSemanticState(setSemState);
+    const w: any = window;
+    const kick = () => { void startSemanticModelDownload(); };
+    const h = w.requestIdleCallback ? w.requestIdleCallback(kick, { timeout: 8000 }) : window.setTimeout(kick, 3000);
+    return () => { off(); if (w.requestIdleCallback && w.cancelIdleCallback) w.cancelIdleCallback(h); else window.clearTimeout(h); };
+  }, []);
   const [statusFilter, setStatusFilter] = useState('All');
   const [tempFilter, setTempFilter] = useState('All');
   const [priorityFilter, setPriorityFilter] = useState('All');
@@ -253,14 +265,14 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
   }, [locationCounts]);
 
   // Filter and sort client-side
-  const filteredQuotations = quotations.filter((q) => {
+  const passesFilters = (q: Quotation, withSearch: boolean): boolean => {
     // Exclude trial records
     if (isTrialRecord(q.client_name, q.contact_number, q.contact_number_raw)) {
       return false;
     }
 
     // Search
-    if (searchQuery.trim()) {
+    if (withSearch && searchQuery.trim()) {
       const s = searchQuery.toLowerCase();
       const match =
         q.client_name.toLowerCase().includes(s) ||
@@ -327,9 +339,29 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
     }
 
     return true;
-  });
+  };
+  const filteredQuotations = quotations.filter((q) => passesFilters(q, true));
 
   // Sorting
+  const exactIds = filteredQuotations.map((q) => q.id).join(',');
+  useEffect(() => {
+    const seq = ++searchSeq.current;
+    setSimilar([]); // never show suggestions for an older query or older filters
+    if (semState !== 'ready' || searchQuery.trim().length < 3) { setSimilar([]); return; }
+    const t = window.setTimeout(async () => {
+      const shown = new Set(exactIds.split(','));
+      const pool = quotations.filter((q) => !isTrialRecord(q.client_name, q.contact_number, q.contact_number_raw) && passesFilters(q, false) && !shown.has(q.id));
+      const docs = pool.map((q) => ({
+        id: q.id,
+        text: [q.client_name, q.pool_type, getQuotationLocation(q), q.pool_dimensions].filter(Boolean).join(' | '),
+      }));
+      const r = await semanticRank(searchQuery, docs, () => seq !== searchSeq.current);
+      if (r && seq === searchSeq.current) setSimilar(r);
+    }, 350);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchQuery, semState, quotations, exactIds, statusFilter, tempFilter, priorityFilter, locationFilter, poolTypeFilter, poolSizeFilter, senderFilter, followupFilter, ageFilter]);
+
   filteredQuotations.sort((a, b) => {
     if (sortOption === 'auto_priority') {
       const scoreA = computeQuotationPriority(a, a.next_followup).score;
@@ -412,7 +444,7 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
       {/* Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-white">
+          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
             Quotations
           </h1>
           <p className="text-xs sm:text-sm text-slate-400">
@@ -796,6 +828,30 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* On-device similar-by-meaning suggestions: suggestions only, order may be wrong */}
+      {searchQuery.trim().length >= 3 && semState === 'loading' && (
+        <p className="text-[11px] text-slate-600 px-1">Smart search is still loading in the background. Exact search works now.</p>
+      )}
+      {similar.length > 0 && (
+        <div id="similar-by-meaning" className="rounded-2xl border border-slate-600 bg-slate-900 p-3">
+          <p className="text-[11px] font-semibold text-slate-100">Similar by meaning (on-device AI, suggestions only, may be wrong)</p>
+          <ul className="mt-2 divide-y divide-slate-700">
+            {similar.map((m) => {
+              const q = quotations.find((x) => x.id === m.id);
+              if (!q) return null;
+              return (
+                <li key={m.id}>
+                  <button type="button" onClick={() => onOpenQuotation(q.id)} className="w-full text-left py-2 text-xs text-slate-50 hover:text-cyan-300">
+                    <span className="font-medium">{q.client_name}</span>
+                    <span className="text-slate-300"> · {[q.pool_type, getQuotationLocation(q), q.pool_dimensions].filter(Boolean).join(' · ')}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
         </div>
       )}
 
