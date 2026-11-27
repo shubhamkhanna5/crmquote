@@ -14,14 +14,55 @@ import {
   CalendarEvent,
 } from '../types';
 
-async function requestJson<T = any>(
+export async function requestJson<T = any>(
   url: string,
   options?: RequestInit,
   fallbackError = 'Request failed'
 ): Promise<T> {
   let res: Response;
+  let pendingKey: string | null = null;
+  let pendingAgeMs = 0;
+  const settle = () => { if (pendingKey) { try { localStorage.removeItem(pendingKey); } catch { /* ignore */ } } };
   try {
+    const method = (options?.method || 'GET').toUpperCase();
+    if (method !== 'GET') {
+      // The op id belongs to the user's intent (method + url + body), not to the attempt. It is kept in
+      // localStorage until the server gives a definite answer, so a retry, a double tap, a dropped connection
+      // or a page reload re-sends the SAME id and the server applies the action once.
+      const h = new Headers(options?.headers || {});
+      if (!h.has('X-Op-Id')) {
+        pendingKey = `crm-op:${method} ${url} ${typeof options?.body === 'string' ? options.body : ''}`;
+        let id: string | null = null;
+        try {
+          const raw = localStorage.getItem(pendingKey);
+          if (raw) {
+            const p = JSON.parse(raw);
+            // An unresolved attempt keeps its id with NO age limit: only a definite server answer retires it, so a
+            // committed-but-unanswered request can never be turned into a second operation by waiting.
+            if (p && p.id) { id = p.id; pendingAgeMs = Date.now() - (p.ts || Date.now()); }
+          }
+        } catch { /* storage unavailable */ }
+        if (!id) {
+          id = (globalThis.crypto as any)?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;
+          try { localStorage.setItem(pendingKey, JSON.stringify({ id, ts: Date.now() })); } catch { /* storage unavailable */ }
+        }
+        h.set('X-Op-Id', id!);
+      }
+      options = { ...options, headers: h };
+    }
     res = await fetch(url, options);
+    // Any HTTP answer below 500 is definite (applied, replayed or refused). 5xx and network errors keep the id for the retry.
+    if (res.status < 500) settle();
+    // The server says it already applied this exact request earlier. Tell the user instead of showing a silent success.
+    if (res.headers.get('X-Op-Replayed') && pendingAgeMs > 5_000 && typeof window !== 'undefined') {
+      const keyForRedo = pendingKey;
+      window.dispatchEvent(new CustomEvent('crm:replayed', { detail: {
+        url, method, ageMs: pendingAgeMs,
+        message: 'This was already saved earlier, so it was not repeated.',
+        // Deliberate repeat: retire the old attempt so the next tap is a brand new operation.
+        treatAsNew: () => { if (keyForRedo) { try { localStorage.removeItem(keyForRedo); } catch { /* ignore */ } } },
+      } }));
+    }
   } catch (netErr: any) {
     throw new Error(`Network error connecting to server: ${netErr?.message || 'Check connection'}`);
   }
