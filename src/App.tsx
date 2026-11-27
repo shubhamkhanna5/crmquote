@@ -50,6 +50,17 @@ import { RotateCw, Search, Plus, CheckCircle2, Layers, Lock } from 'lucide-react
 
 export default function App() {
   const { showToast } = useToast();
+  useEffect(() => {
+    // The server reports it already applied this exact request earlier: say so, never show a silent success.
+    const onReplayed = (e: Event) => {
+      const d: any = (e as CustomEvent).detail || {};
+      showToast(d.message || 'Already saved earlier.', 'info', 9000, {
+        action: { label: 'Do it again', onClick: () => { d.treatAsNew?.(); showToast('Ready. Tap the action once more to repeat it.', 'info'); } },
+      });
+    };
+    window.addEventListener('crm:replayed', onReplayed);
+    return () => window.removeEventListener('crm:replayed', onReplayed);
+  }, [showToast]);
   const [activeTab, setActiveTab] = useState<ActiveTab>('today');
   const [loading, setLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
