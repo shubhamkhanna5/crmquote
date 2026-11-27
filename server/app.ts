@@ -486,14 +486,14 @@ export function createExpressApp() {
   });
 
   // Create Follow-up (Manual Schedule)
-  apiRouter.post('/followups', (req, res) => {
+  apiRouter.post('/followups', async (req, res) => {
     try {
       const { quotation_id, scheduled_date, scheduled_time, type, notes } = req.body;
       if (!quotation_id || !scheduled_date) {
         return res.status(400).json({ error: 'quotation_id and scheduled_date are required' });
       }
 
-      const followup = db.createFollowUp(
+      const followup = await db.createFollowUpDurable(
         {
           quotation_id,
           scheduled_date,
@@ -539,7 +539,7 @@ export function createExpressApp() {
         };
       }
 
-      const result = db.completeFollowUp(
+      const result: any = await db.completeFollowUpDurable(
         req.params.id,
         {
           outcome,
