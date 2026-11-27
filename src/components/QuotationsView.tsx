@@ -440,14 +440,14 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
   };
 
   return (
-    <div className="space-y-5 pb-mobile-nav md:pb-8">
+    <div className="space-y-5 pb-28 md:pb-8">
       {/* Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900">
             Quotations
           </h1>
-          <p className="text-xs sm:text-sm text-slate-400">
+          <p className="text-xs sm:text-sm text-slate-600">
             {filteredQuotations.length} of {quotations.length} quotations shown
           </p>
         </div>
@@ -476,10 +476,10 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
       </div>
 
       {/* Financial KPI Summary Bar (User-specific pipeline value, strictly excluding trial quotes) */}
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 sm:gap-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-3 sm:p-4 shadow-sm">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 sm:gap-3 rounded-2xl border border-slate-800 bg-slate-900 p-3 sm:p-4 shadow-sm">
         <div>
           <div className="flex items-center gap-1.5 mb-0.5">
-            <span className="text-[11px] font-medium text-slate-400">Active Pipeline Value</span>
+            <span className="text-[11px] font-medium text-slate-300">Active Pipeline Value</span>
             {activeUser && activeUser !== 'All' && (
               <span className="inline-flex items-center px-1.5 py-0.2 text-[9px] font-semibold tracking-wide text-cyan-300 bg-cyan-950/90 border border-cyan-700/60 rounded">
                 {activeUser}&apos;s
@@ -489,7 +489,7 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
           <p className="text-lg sm:text-xl font-bold text-cyan-400">
             {formatIndianCurrency(activeQuotedValue)}
           </p>
-          <p className="text-[10px] text-slate-500">
+          <p className="text-[10px] text-slate-300">
             {uniqueActiveQuotes.length} unique clients ({activeQuotations.length} quotes)
           </p>
         </div>
@@ -498,21 +498,21 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
           <p className="text-base sm:text-lg font-bold text-white">
             {formatIndianCurrency(hotValue)}
           </p>
-          <p className="text-[10px] text-slate-500">Ready to close</p>
+          <p className="text-[10px] text-slate-300">Ready to close</p>
         </div>
         <div>
           <span className="text-[11px] font-medium text-amber-400">🟠 Warm Value</span>
           <p className="text-base sm:text-lg font-bold text-white">
             {formatIndianCurrency(warmValue)}
           </p>
-          <p className="text-[10px] text-slate-500">In discussion</p>
+          <p className="text-[10px] text-slate-300">In discussion</p>
         </div>
         <div>
           <span className="text-[11px] font-medium text-emerald-400">Won Value</span>
           <p className="text-base sm:text-lg font-bold text-emerald-300">
             {formatIndianCurrency(wonQuotedValue)}
           </p>
-          <p className="text-[10px] text-slate-500">{wonQuotations.length} closed won</p>
+          <p className="text-[10px] text-slate-300">{wonQuotations.length} closed won</p>
         </div>
       </div>
 
@@ -857,10 +857,10 @@ export const QuotationsView: React.FC<QuotationsViewProps> = ({
 
       {/* Empty State */}
       {filteredQuotations.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-slate-800 bg-slate-900/40 p-12 text-center">
-          <AlertTriangle className="mx-auto h-10 w-10 text-slate-500 mb-3" />
+        <div className="rounded-2xl border border-dashed border-slate-600 bg-slate-900 p-12 text-center">
+          <AlertTriangle className="mx-auto h-10 w-10 text-slate-400 mb-3" />
           <p className="text-base font-semibold text-slate-200">No quotations found</p>
-          <p className="text-xs text-slate-400 mt-1">
+          <p className="text-xs text-slate-300 mt-1">
             Try adjusting your search query or reset your filters.
           </p>
           <button
