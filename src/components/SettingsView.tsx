@@ -58,6 +58,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [supabaseUrl, setSupabaseUrl] = useState(supabaseStatus.url || '');
   const [supabaseKey, setSupabaseKey] = useState('');
   const [isSaving, setIsSaving] = useState(false);
+  const inFlight0 = React.useRef(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [copiedSql, setCopiedSql] = useState(false);
   const [showSqlModal, setShowSqlModal] = useState(false);
@@ -97,6 +98,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (inFlight0.current) return;
+    inFlight0.current = true;
     setIsSaving(true);
     try {
       await api.updateSettings({
@@ -115,6 +118,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     } catch (err: any) {
       showToast(err.message || 'Failed to update settings', 'error');
     } finally {
+      inFlight0.current = false;
       setIsSaving(false);
     }
   };
