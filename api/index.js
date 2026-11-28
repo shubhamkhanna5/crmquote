@@ -227,11 +227,30 @@ function computeAgeDays(dateStr) {
   return Math.max(0, Math.floor(diffMs / (1e3 * 60 * 60 * 24)));
 }
 var calculateQuotationAgeDays = computeAgeDays;
+function isSameQuoteDuplicate(a, b) {
+  if (!a.base || a.base !== b.base) return false;
+  if (!a.date || a.date !== b.date) return false;
+  if (!(Number(a.price) > 0) || Number(a.price) !== Number(b.price)) return false;
+  const terminal = (st) => {
+    const u = String(st || "").trim().toUpperCase();
+    return u === "WON" || u === "LOST" || u === "CANCELLED" || u === "CANCEL" ? u === "CANCEL" ? "CANCELLED" : u : "";
+  };
+  if (terminal(a.status) !== terminal(b.status)) return false;
+  if (String(a.orderId || "").trim() !== String(b.orderId || "").trim()) return false;
+  return true;
+}
 
 // server/db.ts
 var DATA_DIR = process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME ? path.join("/tmp", ".data") : path.join(process.cwd(), ".data");
 var DB_FILE = path.join(DATA_DIR, "db.json");
 var DEFAULT_WORKSPACE_ID = "00000000-0000-0000-0000-000000000001";
+function dedupeStatus(q) {
+  const t = (v) => String(v || "").trim().toUpperCase();
+  const ss = t(q.source_status);
+  if (ss === "WON" || ss === "LOST" || ss === "CANCELLED" || ss === "CANCEL") return ss;
+  const as = t(q.app_status);
+  return as === "WON" || as === "LOST" || as === "CANCELLED" ? as : "";
+}
 var Database = class {
   constructor(opts) {
     this.supabase = null;
@@ -290,39 +309,6 @@ var Database = class {
             storeNeedsSave = true;
           } else if ((s === "CANCELLED" || s === "CANCEL") && q.app_status !== "Cancelled") {
             q.app_status = "Cancelled";
-            storeNeedsSave = true;
-          }
-        }
-        if (store.quotations && store.quotations.length > 0) {
-          const kept = [];
-          const droppedIds = /* @__PURE__ */ new Set();
-          for (const q of store.quotations) {
-            const base = normalizeClientBaseName(q.client_name);
-            const dupIdx = kept.findIndex((k) => {
-              if (k.id === q.id) return false;
-              if (normalizeClientBaseName(k.client_name) !== base) return false;
-              if (phonesMatchOrPrefix(q.contact_number_raw || q.contact_number, k.contact_number_raw || k.contact_number)) return true;
-              if (q.quotation_date && k.quotation_date === q.quotation_date && q.quotation_price > 0 && k.quotation_price === q.quotation_price) return true;
-              return false;
-            });
-            if (dupIdx !== -1) {
-              const existing = kept[dupIdx];
-              const p1Len = (q.contact_number_raw || q.contact_number || "").replace(/\D/g, "").length;
-              const p2Len = (existing.contact_number_raw || existing.contact_number || "").replace(/\D/g, "").length;
-              if (p1Len > p2Len) {
-                droppedIds.add(existing.id);
-                kept[dupIdx] = q;
-              } else {
-                droppedIds.add(q.id);
-              }
-            } else {
-              kept.push(q);
-            }
-          }
-          if (droppedIds.size > 0) {
-            store.quotations = kept;
-            store.followups = (store.followups || []).filter((f) => !droppedIds.has(f.quotation_id));
-            store.activities = (store.activities || []).filter((a) => !a.quotation_id || !droppedIds.has(a.quotation_id));
             storeNeedsSave = true;
           }
         }
@@ -880,15 +866,11 @@ var Database = class {
       const base = normalizeClientBaseName(q.client_name);
       const dupIdx = keptQuotes.findIndex((k) => {
         if (k.archived_at !== q.archived_at) return false;
-        const kBase = normalizeClientBaseName(k.client_name);
-        if (!base || kBase !== base) return false;
-        if (q.quotation_date === k.quotation_date && (q.quotation_price || 0) === (k.quotation_price || 0)) {
-          return true;
-        }
-        if ((q.quotation_price || 0) === (k.quotation_price || 0) && phonesMatchOrPrefix(q.contact_number_raw || q.contact_number, k.contact_number_raw || k.contact_number)) {
-          return true;
-        }
-        return false;
+        if (!k.source_id || !q.source_id || k.source_id !== q.source_id) return false;
+        return isSameQuoteDuplicate(
+          { base, date: q.quotation_date, price: q.quotation_price, status: dedupeStatus(q) },
+          { base: normalizeClientBaseName(k.client_name), date: k.quotation_date, price: k.quotation_price, status: dedupeStatus(k) }
+        );
       });
       if (dupIdx !== -1) {
         const existing = keptQuotes[dupIdx];
@@ -3462,15 +3444,15 @@ var SyncService = class {
             mappedAppStatus = "Cancelled";
           }
           const baseName = normalizeClientBaseName(clientName);
+          const incomingOrderId = normalizeText(row["OrderId"] || row["order_id"] || "");
           const dupIdx = keptQuotes.findIndex((k) => {
             if (k.sourceId === sourceId) return false;
             const kBase = normalizeClientBaseName(k.clientName);
             if (kBase !== baseName) return false;
-            if (phonesMatchOrPrefix(phoneObj.raw, k.phoneRaw)) return true;
-            if (quotationDate && k.quotationDate === quotationDate && quotationPrice > 0 && k.quotationPrice === quotationPrice) {
-              return true;
-            }
-            return false;
+            return isSameQuoteDuplicate(
+              { base: baseName, date: quotationDate, price: quotationPrice, status: sourceStatus, orderId: incomingOrderId },
+              { base: kBase, date: k.quotationDate, price: k.quotationPrice, status: k.sourceStatus, orderId: k.orderId }
+            );
           });
           if (dupIdx !== -1) {
             const existingKept = keptQuotes[dupIdx];
@@ -3493,6 +3475,8 @@ var SyncService = class {
                 quotationDate,
                 quotationPrice,
                 poolDimensions,
+                sourceStatus,
+                orderId: incomingOrderId,
                 rowIdx: i
               };
             } else {
@@ -3516,6 +3500,8 @@ var SyncService = class {
               quotationDate,
               quotationPrice,
               poolDimensions,
+              sourceStatus,
+              orderId: incomingOrderId,
               rowIdx: i
             });
           }
