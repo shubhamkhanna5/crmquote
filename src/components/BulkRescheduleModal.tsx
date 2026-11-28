@@ -19,6 +19,7 @@ export const BulkRescheduleModal: React.FC<BulkRescheduleModalProps> = ({
   const [scheduledDate, setScheduledDate] = useState(tomorrowStr);
   const [notes, setNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const inFlight0 = React.useRef(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -43,6 +44,8 @@ export const BulkRescheduleModal: React.FC<BulkRescheduleModalProps> = ({
       return;
     }
     setError(null);
+    if (inFlight0.current) return;
+    inFlight0.current = true;
     setIsSubmitting(true);
     try {
       await onConfirm(scheduledDate, notes);
@@ -50,6 +53,7 @@ export const BulkRescheduleModal: React.FC<BulkRescheduleModalProps> = ({
     } catch (err: any) {
       setError(err.message || 'Failed to reschedule follow-ups');
     } finally {
+      inFlight0.current = false;
       setIsSubmitting(false);
     }
   };
