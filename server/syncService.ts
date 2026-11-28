@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import Papa from 'papaparse';
 import { db, DEFAULT_WORKSPACE_ID } from './db';
 import {
@@ -11,6 +12,7 @@ import {
   calculateQuotationAgeDays,
   isTrialRecord,
   normalizeClientBaseName,
+  isSameQuoteDuplicate,
   phonesMatchOrPrefix,
 } from './normalizer';
 import { SyncRun, Quotation, Temperature, AppStatus } from './types';
@@ -34,6 +36,11 @@ export interface SyncOptions {
   csvContent?: string;
   workspaceId?: string;
 }
+
+const stableQuoteId = (ws: string, sourceId: string): string => {
+  const h = createHash('sha1').update(`crm-quote:${ws}:${sourceId}`).digest('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+};
 
 export class SyncService {
   /**
@@ -83,6 +90,8 @@ export class SyncService {
     const sheetId = options?.sheetId || settings.sheet_id;
     const sheetGid = options?.sheetGid || settings.sheet_gid || '0';
 
+    // Start from the shared source of truth, not this instance's possibly stale local copy.
+    await db.ensureFresh(workspaceId, 0);
     const syncRun = db.createSyncRun(workspaceId);
 
     try {
@@ -170,6 +179,8 @@ export class SyncService {
         quotationDate: string;
         quotationPrice: number;
         poolDimensions: string;
+        sourceStatus: string;
+        orderId: string;
         rowIdx: number;
       }> = [];
 
@@ -243,7 +254,7 @@ export class SyncService {
           const quotationPrice = normalizePrice(rawPrice);
           const phoneObj = normalizePhone(rawContact);
 
-          // User request: Don't show "Valued Client" or anyone with 9650081896 in the contact number as they are just trials
+          // Trial filter (origin of this rule unverified: a code comment, not recorded user evidence): don't show "Valued Client" or anyone with 9650081896 in the contact number as they are just trials
           if (isTrialRecord(clientName, phoneObj.normalized, phoneObj.raw)) {
             skippedRows.push({
               row_number: i + 1,
@@ -255,7 +266,9 @@ export class SyncService {
             });
             const existingQuotation = db.findQuotationBySourceId(sourceId, workspaceId);
             if (existingQuotation) {
-              db.deleteQuotation(existingQuotation.id, workspaceId);
+              await db.runOp({ kind: 'sync.delete-trial', workspaceId, quotationIds: [existingQuotation.id] }, () =>
+                db.deleteQuotation(existingQuotation.id, workspaceId)
+              );
             }
             continue;
           }
@@ -276,23 +289,19 @@ export class SyncService {
             mappedAppStatus = 'Cancelled';
           }
 
-          // Deduplication on Client Name + Phone (User Request #6)
+          // Same-quotation dedupe. Origin: agent audit item 6 of Sep 29 2026 (agent-authored, not an explicit user instruction).
+          // Merges only identical quotations (name + date + price + outcome + order id); a shared phone alone never merges.
           const baseName = normalizeClientBaseName(clientName);
+          const incomingOrderId = normalizeText(row['OrderId'] || row['order_id'] || '');
           const dupIdx = keptQuotes.findIndex((k) => {
             if (k.sourceId === sourceId) return false;
             const kBase = normalizeClientBaseName(k.clientName);
             if (kBase !== baseName) return false;
-            if (phonesMatchOrPrefix(phoneObj.raw, k.phoneRaw)) return true;
-            // Ayush Dubey case: same name, exact same quotation date and price
-            if (
-              quotationDate &&
-              k.quotationDate === quotationDate &&
-              quotationPrice > 0 &&
-              k.quotationPrice === quotationPrice
-            ) {
-              return true;
-            }
-            return false;
+            // Same quotation only when base name, date and price all match (a shared phone alone is not enough)
+            return isSameQuoteDuplicate(
+              { base: baseName, date: quotationDate, price: quotationPrice, status: sourceStatus, orderId: incomingOrderId },
+              { base: kBase, date: k.quotationDate, price: k.quotationPrice, status: k.sourceStatus, orderId: k.orderId }
+            );
           });
 
           if (dupIdx !== -1) {
@@ -319,6 +328,8 @@ export class SyncService {
                 quotationDate,
                 quotationPrice,
                 poolDimensions,
+                sourceStatus,
+                orderId: incomingOrderId,
                 rowIdx: i,
               };
             } else {
@@ -343,6 +354,8 @@ export class SyncService {
               quotationDate,
               quotationPrice,
               poolDimensions,
+              sourceStatus,
+              orderId: incomingOrderId,
               rowIdx: i,
             });
           }
@@ -378,7 +391,8 @@ export class SyncService {
             inferLocationFromPhone(phoneObj.raw || phoneObj.normalized);
 
           // 1. Match or Create Client (PRD Section 19, 20, 21)
-          const client = db.upsertClient(
+          // The client is created/matched INSIDE the same atomic operation as the quote that references it.
+          const upsertClientNow = () => db.upsertClient(
             {
               name: clientName,
               phone: phoneObj.display || phoneObj.normalized,
@@ -416,7 +430,10 @@ export class SyncService {
               ? existingQuotation.contact_number_raw || phoneObj.raw
               : phoneObj.raw;
 
-            const { changed } = db.updateQuotationSheetFields(
+            // All field updates for this row are one atomic write that sends only the changed fields
+            // and refuses (instead of overwriting) if the quote changed since it was read.
+            const updOp = await db.runOp({ kind: 'sync.update-quote', workspaceId, quotationIds: [existingQuotation.id] }, () => {
+            const upd = db.updateQuotationSheetFields(
               existingQuotation.id,
               {
                 client_name: clientName,
@@ -447,6 +464,9 @@ export class SyncService {
               db.updateQuotationAppFields(existingQuotation.id, { location: inferredLocation }, workspaceId);
             }
 
+              return { changed: upd.changed };
+            });
+            const changed = !!(updOp.result && (updOp.result as any).changed);
             if (changed) {
               updatedCount++;
             } else {
@@ -456,8 +476,14 @@ export class SyncService {
           }
 
           // INSERT new quotation (only when a new quotation is found in the Google Sheet)
+          // New imported quote + its first follow-up are one exactly-once operation keyed by source id.
+          // A retry, a second instance or a parallel sync replays the stored result instead of adding another.
+          const newOp = await db.runOp({ kind: 'sync.new-quote', opId: `sync-new:${workspaceId}:${sourceId}`, workspaceId, quotationIds: [stableQuoteId(workspaceId, String(sourceId))] }, () => {
+          if (db.getQuotationById(stableQuoteId(workspaceId, String(sourceId)), workspaceId)) return { id: stableQuoteId(workspaceId, String(sourceId)), existed: true };
+          const client = upsertClientNow();
           const newQuote = db.insertQuotation(
             {
+              ...({ id: stableQuoteId(workspaceId, String(sourceId)) } as any),
               workspace_id: workspaceId,
               source_id: sourceId,
               client_id: client.id,
@@ -514,6 +540,9 @@ export class SyncService {
               );
             }
           }
+            return { id: newQuote.id };
+          });
+          if (newOp.replayed || newOp.conflict) { unchangedCount++; continue; }
 
           createdCount++;
         } catch (rowErr: any) {

@@ -11,7 +11,8 @@ export async function ensureDataReady() {
     hydrationPromise = (async () => {
       try {
         const hydrated = await db.hydrateFromSupabase(DEFAULT_WORKSPACE_ID);
-        if (!hydrated && db.getQuotations(DEFAULT_WORKSPACE_ID).length === 0) {
+        // Never import from the sheet at boot when Supabase is the store (a failed read must not turn into writes, and previews share production data).
+        if (!hydrated && !db.getSupabaseStatus().connected && db.getQuotations(DEFAULT_WORKSPACE_ID).length === 0) {
           await SyncService.runSync({ workspaceId: DEFAULT_WORKSPACE_ID });
         }
       } catch (e) {
@@ -45,14 +46,73 @@ export function createExpressApp() {
     next();
   });
 
+  // Reads see what other instances wrote (Supabase is the source of truth; at most one pull per few seconds).
+  app.use(async (req, _res, next) => {
+    try {
+      if (req.method === 'GET' && !/\/(health|sync|settings|supabase)/.test(req.path)) {
+        await db.ensureFresh(DEFAULT_WORKSPACE_ID);
+        if (db.freshness.error) {
+          // Never silently serve possibly-stale data: tell the client how old it is and why.
+          _res.setHeader('X-Data-Stale', '1');
+          _res.setHeader('X-Data-Age-Seconds', String(Math.round((Date.now() - db.freshness.okAt) / 1000)));
+        }
+      }
+    } catch (e) {
+      console.warn('[Freshness warning]', e);
+    }
+    next();
+  });
+
+  const opIdOf = (req: express.Request): string | undefined => {
+    const h = req.header('x-op-id') || (req.body && req.body.op_id);
+    return typeof h === 'string' && h.length >= 8 && h.length <= 100 ? 'ui-' + h : undefined;
+  };
+  const intentOf = (req: express.Request): string => {
+    const { op_id, ...rest } = (req.body || {}) as any;
+    return `${req.method} ${req.baseUrl}${req.path} ${JSON.stringify(rest)}`;
+  };
+  const saveFailed = (res: express.Response, err: any) =>
+    res.status(/changed by someone else|already used for a different request/.test(err?.message || '') ? 409 : /not installed|Could not save|Could not read/.test(err?.message || '') ? 503 : 400).json({ error: err.message });
+  const OPEN = ['Scheduled', 'Due', 'Overdue'];
+
+  const NF = 'NOT_FOUND';
+  const runRoute = async (
+    req: express.Request,
+    res: express.Response,
+    spec: { kind: string; quotationIds?: string[]; notFound?: string; status?: number },
+    mutate: () => any,
+    shape: (r: any) => any = (r) => r
+  ) => {
+    try {
+      const op = await db.runOp({ kind: spec.kind, opId: opIdOf(req), intent: intentOf(req), quotationIds: spec.quotationIds }, () => {
+        const r = mutate();
+        if (r === null || r === undefined || r === false) throw new Error(NF);
+        return r;
+      });
+      if (op.replayed) res.setHeader('X-Op-Replayed', '1');
+      res.status(spec.status || 200).json(shape(op.result));
+    } catch (err: any) {
+      if (err?.message === NF) return res.status(404).json({ error: spec.notFound || 'Not found' });
+      saveFailed(res, err);
+    }
+  };
+
   // Create API router that works regardless of whether requests have /api prefix or not
   const apiRouter = express.Router();
 
   // Health & System Status
-  apiRouter.get('/health', (req, res) => {
+  // Public health: role name and a ready flag only (no raw errors, no values). The DB probe is cached for 60s.
+  let healthCache: { at: number; atomic: { keyRole: string; ready: boolean } } | null = null;
+  apiRouter.get('/health', async (req, res) => {
+    if (!healthCache || Date.now() - healthCache.at > 60000) {
+      const a = await db.atomicSaveStatus().catch(() => ({ keyRole: db.keyRole, crmOpsReadable: false }));
+      healthCache = { at: Date.now(), atomic: { keyRole: a.keyRole, ready: !!a.crmOpsReadable } };
+    }
+    res.setHeader('Cache-Control', 'public, max-age=60');
     res.json({
       status: 'ok',
       supabase: db.getSupabaseStatus(),
+      atomicSave: healthCache.atomic,
       timestamp: new Date().toISOString(),
     });
   });
@@ -314,122 +374,74 @@ export function createExpressApp() {
 
   // Update Quotation Status / Temperature / Priority / Notes (PRD Section 38, 54, 55, 56)
   apiRouter.patch('/quotations/:id', (req, res) => {
-    try {
-      const { app_status, temperature, priority, internal_notes, location } = req.body;
-      const updates: Partial<Quotation> = {};
-
-      if (app_status) updates.app_status = app_status as AppStatus;
-      if (temperature) updates.temperature = temperature as Temperature;
-      if (priority) updates.priority = priority as Priority;
-      if (internal_notes !== undefined) updates.internal_notes = internal_notes;
-      if (location !== undefined) updates.location = location;
-
-      const updated = db.updateQuotation(req.params.id, updates, DEFAULT_WORKSPACE_ID);
-      if (!updated) {
-        return res.status(404).json({ error: 'Quotation not found' });
-      }
-
-      res.json(updated);
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
+    const { app_status, temperature, priority, internal_notes, location } = req.body;
+    const updates: Partial<Quotation> = {};
+    if (app_status) updates.app_status = app_status as AppStatus;
+    if (temperature) updates.temperature = temperature as Temperature;
+    if (priority) updates.priority = priority as Priority;
+    if (internal_notes !== undefined) updates.internal_notes = internal_notes;
+    if (location !== undefined) updates.location = location;
+    return runRoute(req, res, { kind: 'quotation.update', quotationIds: [req.params.id], notFound: 'Quotation not found' }, () =>
+      db.updateQuotation(req.params.id, updates, DEFAULT_WORKSPACE_ID)
+    );
   });
 
   // Mark Quotation Won / Lost Shortcut
   apiRouter.post('/quotations/:id/status', (req, res) => {
-    try {
-      const { status, reason } = req.body;
-      if (!['Won', 'Lost', 'Cancelled', 'Active', 'In Discussion', 'Waiting for Client', 'On Hold'].includes(status)) {
-        return res.status(400).json({ error: 'Invalid status' });
-      }
-
+    const { status, reason } = req.body;
+    if (!['Won', 'Lost', 'Cancelled', 'Active', 'In Discussion', 'Waiting for Client', 'On Hold'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid status' });
+    }
+    return runRoute(req, res, { kind: 'quotation.status', quotationIds: [req.params.id], notFound: 'Quotation not found' }, () => {
       const quote = db.getQuotationById(req.params.id, DEFAULT_WORKSPACE_ID);
-      if (!quote) {
-        return res.status(404).json({ error: 'Quotation not found' });
-      }
-
+      if (!quote) return null;
       const updates: Partial<Quotation> = { app_status: status as AppStatus };
       if (reason) {
         updates.internal_notes = quote.internal_notes
           ? `${quote.internal_notes}\n[Status update note]: ${reason}`
           : `[Status update note]: ${reason}`;
       }
-
-      const updated = db.updateQuotation(req.params.id, updates, DEFAULT_WORKSPACE_ID);
-      res.json(updated);
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
+      return db.updateQuotation(req.params.id, updates, DEFAULT_WORKSPACE_ID);
+    });
   });
 
   // Record Direct Action on Quotation (uses db.logQuotationAction and awaits Supabase sync)
-  apiRouter.post('/quotations/:id/action', async (req, res) => {
-    try {
-      const { type, outcome, notes, app_status, temperature } = req.body;
-      const result = db.logQuotationAction(
-        req.params.id,
-        {
-          type: type || 'Call',
-          outcome: outcome || 'Spoke to client',
-          notes,
-          app_status,
-          temperature,
-        },
-        DEFAULT_WORKSPACE_ID
-      );
-
-      // Await Supabase persistence so activities & completed actions are NEVER lost on serverless/reload
-      const recentActs = db.getActivitiesByQuotationId(req.params.id, DEFAULT_WORKSPACE_ID).slice(0, 3);
-      await Promise.allSettled([
-        db.syncFollowUpToSupabase(result.followup),
-        db.syncQuotationToSupabase(result.quotation),
-        ...recentActs.map((a) => db.syncActivityToSupabase(a)),
-      ]);
-
-      res.json({ followup: result.followup, quotation: result.quotation });
-    } catch (err: any) {
-      res.status(err.message === 'Quotation not found' ? 404 : 500).json({ error: err.message });
-    }
+  apiRouter.post('/quotations/:id/action', (req, res) => {
+    const { type, outcome, notes, app_status, temperature } = req.body;
+    return runRoute(
+      req,
+      res,
+      { kind: 'quotation.action', quotationIds: [req.params.id], notFound: 'Quotation not found' },
+      () => {
+        const r = db.logQuotationAction(
+          req.params.id,
+          { type: type || 'Call', outcome: outcome || 'Spoke to client', notes, app_status, temperature },
+          DEFAULT_WORKSPACE_ID
+        );
+        return { followup: r.followup, quotation: r.quotation };
+      }
+    );
   });
 
   // Archive Quotation (Soft Delete / Dismiss)
   apiRouter.post('/quotations/:id/archive', (req, res) => {
-    try {
-      const updated = db.archiveQuotation(req.params.id, DEFAULT_WORKSPACE_ID);
-      if (!updated) {
-        return res.status(404).json({ error: 'Quotation not found' });
-      }
-      res.json({ success: true, quotation: updated });
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
+    return runRoute(req, res, { kind: 'quotation.archive', quotationIds: [req.params.id], notFound: 'Quotation not found' },
+      () => db.archiveQuotation(req.params.id, DEFAULT_WORKSPACE_ID), (q) => ({ success: true, quotation: q }));
   });
 
   // Delete Quotation Permanently
   apiRouter.delete('/quotations/:id', (req, res) => {
-    try {
-      const success = db.deleteQuotation(req.params.id, DEFAULT_WORKSPACE_ID);
-      if (!success) {
-        return res.status(404).json({ error: 'Quotation not found' });
-      }
-      res.json({ success: true });
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
+    return runRoute(req, res, { kind: 'quotation.delete', quotationIds: [req.params.id], notFound: 'Quotation not found' },
+      () => db.deleteQuotation(req.params.id, DEFAULT_WORKSPACE_ID), () => ({ success: true }));
   });
 
   // Create Manual / Direct Quotation
   apiRouter.post('/quotations', (req, res) => {
-    try {
-      const { client_name, contact_number, quotation_price } = req.body;
-      if (!client_name || !contact_number || quotation_price === undefined) {
-        return res.status(400).json({ error: 'client_name, contact_number, and quotation_price are required' });
-      }
-      const result = db.createDirectQuotation(req.body, DEFAULT_WORKSPACE_ID);
-      res.status(201).json(result);
-    } catch (err: any) {
-      res.status(400).json({ error: err.message });
+    const { client_name, contact_number, quotation_price } = req.body;
+    if (!client_name || !contact_number || quotation_price === undefined) {
+      return res.status(400).json({ error: 'client_name, contact_number, and quotation_price are required' });
     }
+    return runRoute(req, res, { kind: 'quotation.create', status: 201 }, () => db.createDirectQuotation(req.body, DEFAULT_WORKSPACE_ID));
   });
 
   // Follow-ups List & Filters (PRD Section 60, 61, 62)
@@ -486,103 +498,78 @@ export function createExpressApp() {
   });
 
   // Create Follow-up (Manual Schedule)
-  apiRouter.post('/followups', (req, res) => {
+  apiRouter.post('/followups', async (req, res) => {
     try {
       const { quotation_id, scheduled_date, scheduled_time, type, notes } = req.body;
       if (!quotation_id || !scheduled_date) {
         return res.status(400).json({ error: 'quotation_id and scheduled_date are required' });
       }
-
-      const followup = db.createFollowUp(
+      const data = { quotation_id, scheduled_date, scheduled_time: scheduled_time || '10:30', type: type || 'Call', notes };
+      const op = await db.runOp(
         {
-          quotation_id,
-          scheduled_date,
-          scheduled_time: scheduled_time || '10:30',
-          type: type || 'Call',
-          notes,
+          kind: 'followup.create',
+          opId: opIdOf(req), intent: intentOf(req),
+          quotationIds: [quotation_id],
+          guards: [{ guard: 'no_open_like', quotation_id, scheduled_date, scheduled_time: data.scheduled_time, type: data.type }],
         },
-        DEFAULT_WORKSPACE_ID
+        () => db.createFollowUp(data, DEFAULT_WORKSPACE_ID)
       );
-
-      res.status(201).json(followup);
+      if (op.conflict) {
+        const existing = db
+          .getAllFollowUpsRaw(DEFAULT_WORKSPACE_ID)
+          .find((f) => f.quotation_id === quotation_id && f.scheduled_date === scheduled_date && (f.scheduled_time || '10:30') === data.scheduled_time && (f.type || 'Call') === data.type && OPEN.includes(f.status));
+        return res.status(200).json(existing || { error: 'An identical open follow-up already exists' });
+      }
+      if (op.replayed) res.setHeader('X-Op-Replayed', '1');
+      res.status(op.replayed ? 200 : 201).json(op.result);
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      saveFailed(res, err);
     }
   });
 
   // Complete Follow-up (PRD Section 42 & 43) — awaits Supabase persistence for reliability
   const handleFollowupComplete = async (req: express.Request, res: express.Response) => {
     try {
-      const {
-        outcome,
-        notes,
-        next_followup_date,
-        next_followup_time,
-        next_followup_type,
-        temperature,
-        app_status,
-      } = req.body;
-
+      const { outcome, notes, next_followup_date, next_followup_time, next_followup_type, temperature, app_status } = req.body;
       if (!outcome) {
         return res.status(400).json({ error: 'Outcome is required to log follow-up completion' });
       }
-
       let nextAction: any = undefined;
       if (req.body.nextAction) {
         nextAction = req.body.nextAction;
       } else if (next_followup_date) {
-        nextAction = {
-          type: 'custom',
-          customDate: next_followup_date,
-          customTime: next_followup_time || '10:30',
-          followupType: next_followup_type || 'Call',
-        };
+        nextAction = { type: 'custom', customDate: next_followup_date, customTime: next_followup_time || '10:30', followupType: next_followup_type || 'Call' };
       }
-
-      const result = db.completeFollowUp(
-        req.params.id,
+      const id = req.params.id;
+      const op = await db.runOp(
         {
-          outcome,
-          notes,
-          nextAction,
+          kind: 'followup.complete',
+          opId: opIdOf(req), intent: intentOf(req),
+          followupIds: [id],
+          guards: [{ guard: 'followup_status_in', id, status_in: OPEN }],
         },
-        DEFAULT_WORKSPACE_ID
-      );
-
-      const finalTemp = outcome === 'Not interested' ? 'cold' : temperature;
-      const finalStatus = outcome === 'Not interested' ? 'Lost' : app_status;
-      const quoteId = result?.completed?.quotation_id;
-      let updatedQuote: Quotation | null = null;
-      if (quoteId && (finalTemp || finalStatus)) {
-        updatedQuote = db.updateQuotation(
-          quoteId,
-          { temperature: finalTemp, app_status: finalStatus },
-          DEFAULT_WORKSPACE_ID
-        );
-      } else if (quoteId) {
-        updatedQuote = db.getQuotationById(quoteId, DEFAULT_WORKSPACE_ID);
-      }
-
-      // Await Supabase sync so completed follow-ups, next schedules, and activity logs NEVER get wiped
-      const syncTasks: Promise<any>[] = [db.syncFollowUpToSupabase(result.completed)];
-      if (result.nextFollowup) syncTasks.push(db.syncFollowUpToSupabase(result.nextFollowup));
-      if (updatedQuote) syncTasks.push(db.syncQuotationToSupabase(updatedQuote));
-      if (quoteId) {
-        const recentActs = db.getActivitiesByQuotationId(quoteId, DEFAULT_WORKSPACE_ID).slice(0, 4);
-        for (const act of recentActs) {
-          syncTasks.push(db.syncActivityToSupabase(act));
+        () => {
+          const result = db.completeFollowUp(id, { outcome, notes, nextAction }, DEFAULT_WORKSPACE_ID);
+          const finalTemp = outcome === 'Not interested' ? 'cold' : temperature;
+          const finalStatus = outcome === 'Not interested' ? 'Lost' : app_status;
+          const quoteId = result?.completed?.quotation_id;
+          if (quoteId && (finalTemp || finalStatus)) {
+            db.updateQuotation(quoteId, { temperature: finalTemp, app_status: finalStatus }, DEFAULT_WORKSPACE_ID);
+          }
+          return result;
         }
+      );
+      if (op.conflict) {
+        // Already completed (or no longer open) by an earlier request: report what is stored.
+        const done = db.getAllFollowUpsRaw(DEFAULT_WORKSPACE_ID).find((f) => f.id === id);
+        if (!done) return res.status(404).json({ error: 'Follow-up not found' });
+        return res.json({ success: true, alreadyCompleted: true, completed: done, followup: done, nextFollowup: null });
       }
-      await Promise.allSettled(syncTasks);
-
-      res.json({
-        success: true,
-        completed: result.completed,
-        followup: result.completed,
-        nextFollowup: result.nextFollowup,
-      });
+      const r: any = op.result;
+      if (op.replayed) res.setHeader('X-Op-Replayed', '1');
+      res.json({ success: true, replayed: op.replayed, completed: r.completed, followup: r.completed, nextFollowup: r.nextFollowup });
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      saveFailed(res, err);
     }
   };
 
@@ -590,7 +577,7 @@ export function createExpressApp() {
   apiRouter.post('/followups/:id/done', handleFollowupComplete);
 
   // Reschedule Follow-up (PRD Section 40)
-  apiRouter.post('/followups/:id/reschedule', (req, res) => {
+  apiRouter.post('/followups/:id/reschedule', async (req, res) => {
     try {
       const { scheduled_date, scheduled_time, reason, newDate, newTime, notes } = req.body;
       const targetDate = scheduled_date || newDate;
@@ -601,62 +588,70 @@ export function createExpressApp() {
         return res.status(400).json({ error: 'scheduled_date or newDate is required' });
       }
 
-      const updated = db.rescheduleFollowUp(
-        req.params.id,
-        targetDate,
-        targetTime,
-        targetReason,
-        DEFAULT_WORKSPACE_ID
+      const id = req.params.id;
+      const op = await db.runOp(
+        { kind: 'followup.reschedule', opId: opIdOf(req), intent: intentOf(req), followupIds: [id], guards: [{ guard: 'followup_status_in', id, status_in: OPEN }] },
+        () => db.rescheduleFollowUp(id, targetDate, targetTime, targetReason, DEFAULT_WORKSPACE_ID)
       );
-
-      if (!updated) {
-        return res.status(404).json({ error: 'Follow-up not found' });
+      if (op.conflict) {
+        const cur = db.getAllFollowUpsRaw(DEFAULT_WORKSPACE_ID).find((f) => f.id === id);
+        return res.status(409).json({ error: 'Follow-up is no longer open (already completed or changed)', followup: cur || null });
       }
-
-      res.json(updated);
+      res.json(op.result);
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      saveFailed(res, err);
     }
   });
 
   // Cancel Follow-up
-  apiRouter.post('/followups/:id/cancel', (req, res) => {
+  apiRouter.post('/followups/:id/cancel', async (req, res) => {
     try {
-      const canceled = db.cancelFollowUp(req.params.id, DEFAULT_WORKSPACE_ID);
-      if (!canceled) {
-        return res.status(404).json({ error: 'Follow-up not found' });
+      const id = req.params.id;
+      const op = await db.runOp(
+        { kind: 'followup.cancel', opId: opIdOf(req), intent: intentOf(req), followupIds: [id], guards: [{ guard: 'followup_status_in', id, status_in: OPEN }] },
+        () => db.cancelFollowUp(id, DEFAULT_WORKSPACE_ID)
+      );
+      if (op.conflict) {
+        const cur = db.getAllFollowUpsRaw(DEFAULT_WORKSPACE_ID).find((f) => f.id === id);
+        return res.status(409).json({ error: 'Follow-up is no longer open', followup: cur || null });
       }
-      res.json(canceled);
+      res.json(op.result);
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      saveFailed(res, err);
     }
   });
 
   // Bulk Assign Follow-ups
-  apiRouter.post('/followups/bulk-assign', (req, res) => {
+  apiRouter.post('/followups/bulk-assign', async (req, res) => {
     try {
       const { followupIds, senderName } = req.body;
       if (!Array.isArray(followupIds) || !senderName) {
         return res.status(400).json({ error: 'followupIds array and senderName are required' });
       }
-      const result = db.bulkAssignFollowUps(followupIds, senderName, DEFAULT_WORKSPACE_ID);
-      res.json(result);
+      const op = await db.runOp({ kind: 'followup.bulk-assign', opId: opIdOf(req), intent: intentOf(req), followupIds }, () =>
+        db.bulkAssignFollowUps(followupIds, senderName, DEFAULT_WORKSPACE_ID)
+      );
+      res.json(op.result);
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      saveFailed(res, err);
     }
   });
 
   // Bulk Reschedule Follow-ups
-  apiRouter.post('/followups/bulk-reschedule', (req, res) => {
+  apiRouter.post('/followups/bulk-reschedule', async (req, res) => {
     try {
       const { followupIds, scheduledDate, notes } = req.body;
       if (!Array.isArray(followupIds) || !scheduledDate) {
         return res.status(400).json({ error: 'followupIds array and scheduledDate are required' });
       }
-      const result = db.bulkRescheduleFollowUps(followupIds, scheduledDate, notes, DEFAULT_WORKSPACE_ID);
-      res.json(result);
+      const op = await db.runOp(
+        { kind: 'followup.bulk-reschedule', opId: opIdOf(req), intent: intentOf(req), followupIds, guards: followupIds.map((id: string) => ({ guard: 'followup_status_in', id, status_in: OPEN })) },
+        () => db.bulkRescheduleFollowUps(followupIds, scheduledDate, notes, DEFAULT_WORKSPACE_ID)
+      );
+      if (op.conflict) return res.status(409).json({ error: 'One or more follow-ups changed since you opened them. Reload and retry.' });
+      res.json(op.result);
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      saveFailed(res, err);
     }
   });
 
@@ -687,33 +682,28 @@ export function createExpressApp() {
         return res.status(400).json({ error: 'followup_id, start_at, and end_at are required' });
       }
 
-      const calEvent = db.upsertCalendarEvent(
-        {
-          followup_id,
-          provider: provider || 'google',
-          external_event_id,
-          calendar_id: calendar_id || 'primary',
-          status: status || 'active',
-          start_at,
-          end_at,
-          html_link,
-        },
-        DEFAULT_WORKSPACE_ID
+      return runRoute(req, res, { kind: 'calendar.sync', quotationIds: db.getAllFollowUpsRaw(DEFAULT_WORKSPACE_ID).filter((f) => f.id === followup_id).map((f) => f.quotation_id) }, () =>
+        db.upsertCalendarEvent(
+          {
+            followup_id,
+            provider: provider || 'google',
+            external_event_id,
+            calendar_id: calendar_id || 'primary',
+            status: status || 'active',
+            start_at,
+            end_at,
+            html_link,
+          },
+          DEFAULT_WORKSPACE_ID
+        )
       );
-
-      res.json(calEvent);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
   });
 
   apiRouter.delete('/calendar/events/:followup_id', (req, res) => {
-    try {
-      const success = db.deleteCalendarEvent(req.params.followup_id, DEFAULT_WORKSPACE_ID);
-      res.json({ success });
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
+    return runRoute(req, res, { kind: 'calendar.delete' }, () => ({ success: db.deleteCalendarEvent(req.params.followup_id, DEFAULT_WORKSPACE_ID) }));
   });
 
   // Clients List (PRD Section 19, 20, 53)
@@ -742,30 +732,15 @@ export function createExpressApp() {
 
   // Update Client Notes
   apiRouter.patch('/clients/:id/notes', (req, res) => {
-    try {
-      const { notes } = req.body;
-      const updated = db.updateClient(req.params.id, { notes }, DEFAULT_WORKSPACE_ID);
-      if (!updated) {
-        return res.status(404).json({ error: 'Client not found' });
-      }
-      res.json(updated);
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
+    const { notes } = req.body;
+    return runRoute(req, res, { kind: 'client.notes', notFound: 'Client not found' }, () => db.updateClient(req.params.id, { notes }, DEFAULT_WORKSPACE_ID));
   });
 
   // Update Client Location
   apiRouter.patch('/clients/:id/location', (req, res) => {
-    try {
-      const { location } = req.body;
-      const updated = db.updateClient(req.params.id, { location: location || null }, DEFAULT_WORKSPACE_ID);
-      if (!updated) {
-        return res.status(404).json({ error: 'Client not found' });
-      }
-      res.json(updated);
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
+    const { location } = req.body;
+    return runRoute(req, res, { kind: 'client.location', notFound: 'Client not found' }, () =>
+      db.updateClient(req.params.id, { location: location || null }, DEFAULT_WORKSPACE_ID));
   });
 
   // Timeline / Activity Log (PRD Section 58 & 59)
@@ -873,11 +848,8 @@ export function createExpressApp() {
 
   apiRouter.post('/supabase/sync-all', async (req, res) => {
     try {
-      await db.syncAllToSupabase(DEFAULT_WORKSPACE_ID);
-      res.json({
-        success: true,
-        message: 'All local quotation records synced to Supabase successfully.',
-      });
+      // Disabled on purpose: Supabase is the source of truth; a whole-store push from one instance could overwrite newer data.
+      res.status(410).json({ success: false, error: 'Bulk push is disabled. All saves go through atomic operations; use /supabase/pull to refresh.' });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -885,11 +857,8 @@ export function createExpressApp() {
 
   apiRouter.post('/supabase/push', async (req, res) => {
     try {
-      await db.syncAllToSupabase(DEFAULT_WORKSPACE_ID);
-      res.json({
-        success: true,
-        message: 'All local quotation records synced to Supabase successfully.',
-      });
+      // Disabled on purpose: Supabase is the source of truth; a whole-store push from one instance could overwrite newer data.
+      res.status(410).json({ success: false, error: 'Bulk push is disabled. All saves go through atomic operations; use /supabase/pull to refresh.' });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }

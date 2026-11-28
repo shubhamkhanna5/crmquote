@@ -360,3 +360,29 @@ export function computeAgeDays(dateStr: string): number {
 
 export const calculateQuotationAgeDays = computeAgeDays;
 
+
+
+
+/**
+ * Same-quotation test used by every duplicate merge (sheet sync stage 1, store load, sanitize).
+ * Two rows are one quotation only when client base name, quotation date AND price all match.
+ * A shared phone number alone never merges quotations (a client can hold several independent quotes).
+ * Rows whose terminal outcome (Won/Lost/Cancelled vs open) or order id differ are never merged.
+ */
+export function isSameQuoteDuplicate(
+  a: { base: string; date?: string | null; price?: number | null; status?: string | null; orderId?: string | null },
+  b: { base: string; date?: string | null; price?: number | null; status?: string | null; orderId?: string | null }
+): boolean {
+  if (!a.base || a.base !== b.base) return false;
+  if (!a.date || a.date !== b.date) return false;
+  if (!(Number(a.price) > 0) || Number(a.price) !== Number(b.price)) return false;
+  const terminal = (st?: string | null): string => {
+    const u = String(st || '').trim().toUpperCase();
+    return u === 'WON' || u === 'LOST' || u === 'CANCELLED' || u === 'CANCEL' ? (u === 'CANCEL' ? 'CANCELLED' : u) : '';
+  };
+  // Any difference in terminal outcome (including Won/Lost vs open) or order id keeps the rows apart,
+  // so a Won/Lost/order-id fact is never dropped by a merge.
+  if (terminal(a.status) !== terminal(b.status)) return false;
+  if (String(a.orderId || '').trim() !== String(b.orderId || '').trim()) return false;
+  return true;
+}

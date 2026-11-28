@@ -37,6 +37,10 @@ export default defineConfig(() => {
             },
           ],
         },
+        workbox: {
+          globIgnores: ['ai/**'],
+          navigateFallbackDenylist: [/^\/api\//, /^\/ai\//],
+        },
         devOptions: {
           enabled: false,
         },

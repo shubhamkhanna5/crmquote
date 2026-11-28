@@ -29,6 +29,7 @@ export const RescheduleModal: React.FC<RescheduleModalProps> = ({
   const [customDate, setCustomDate] = useState(getDateForOption('tomorrow'));
   const [time, setTime] = useState(followup?.scheduled_time || '10:30');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const inFlight0 = React.useRef(false);
 
   // Close on Escape key (capture phase)
   useEffect(() => {
@@ -47,6 +48,8 @@ export const RescheduleModal: React.FC<RescheduleModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (inFlight0.current) return;
+    inFlight0.current = true;
     setIsSubmitting(true);
     try {
       let finalDate = customDate;
@@ -58,6 +61,7 @@ export const RescheduleModal: React.FC<RescheduleModalProps> = ({
     } catch (err: any) {
       showToast(err.message || 'Failed to reschedule', 'error');
     } finally {
+      inFlight0.current = false;
       setIsSubmitting(false);
     }
   };

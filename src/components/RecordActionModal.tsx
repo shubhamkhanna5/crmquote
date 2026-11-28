@@ -85,6 +85,7 @@ export const RecordActionModal: React.FC<RecordActionModalProps> = ({
   const [customDate, setCustomDate] = useState(getQuickScheduleDate(7));
   const [customTime, setCustomTime] = useState('10:30');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const inFlight0 = React.useRef(false);
 
   // Close on Escape key (capture phase)
   useEffect(() => {
@@ -103,6 +104,8 @@ export const RecordActionModal: React.FC<RecordActionModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (inFlight0.current) return;
+    inFlight0.current = true;
     setIsSubmitting(true);
     try {
       let nextFupMsg = '';
@@ -210,6 +213,7 @@ export const RecordActionModal: React.FC<RecordActionModalProps> = ({
     } catch (err: any) {
       showToast(err.message || 'Failed to record action', 'error');
     } finally {
+      inFlight0.current = false;
       setIsSubmitting(false);
     }
   };

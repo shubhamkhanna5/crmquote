@@ -82,7 +82,9 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
   const [internalNotes, setInternalNotes] = useState('');
   const [location, setLocation] = useState('');
   const [isSaving, setIsSaving] = useState(false);
+  const inFlight0 = React.useRef(false);
   const [isQuickScheduling, setIsQuickScheduling] = useState(false);
+  const inFlight1 = React.useRef(false);
   const [hasChanges, setHasChanges] = useState(false);
   const [recordActionModalOpen, setRecordActionModalOpen] = useState(false);
   const [showMoreDetails, setShowMoreDetails] = useState(false);
@@ -144,6 +146,8 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
 
   const handleSaveAppFields = async () => {
     if (!quotationId) return;
+    if (inFlight0.current) return;
+    inFlight0.current = true;
     setIsSaving(true);
     try {
       await api.updateQuotationAppFields(quotationId, {
@@ -162,6 +166,7 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
     } catch (err: any) {
       showToast(err.message || 'Failed to save changes', 'error');
     } finally {
+      inFlight0.current = false;
       setIsSaving(false);
     }
   };
@@ -197,6 +202,8 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
   const handleQuickSchedule = async (daysAhead: number) => {
     if (!data?.quotation) return;
     const q = data.quotation;
+    if (inFlight1.current) return;
+    inFlight1.current = true;
     setIsQuickScheduling(true);
     try {
       const scheduledDate = getQuickScheduleDate(daysAhead);
@@ -228,6 +235,7 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
     } catch (err: any) {
       showToast(err.message || 'Failed to schedule follow-up', 'error');
     } finally {
+      inFlight1.current = false;
       setIsQuickScheduling(false);
     }
   };

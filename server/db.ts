@@ -24,6 +24,7 @@ import {
   normalizePhone,
   normalizePrice,
   normalizeClientBaseName,
+  isSameQuoteDuplicate,
   phonesMatchOrPrefix,
 } from './normalizer';
 
@@ -47,24 +48,53 @@ interface DBStore {
   calendar_events: CalendarEvent[];
 }
 
-class Database {
+// Order ids are not stored on quotations, so store-level merges can only compare the terminal outcome
+// (source status, else app status). Order-id conflicts are only checkable at sheet-sync time.
+function dedupeStatus(q: { source_status?: string | null; app_status?: string | null }): string {
+  const t = (v?: string | null) => String(v || '').trim().toUpperCase();
+  const ss = t(q.source_status);
+  if (ss === 'WON' || ss === 'LOST' || ss === 'CANCELLED' || ss === 'CANCEL') return ss;
+  const as = t(q.app_status);
+  return as === 'WON' || as === 'LOST' || as === 'CANCELLED' ? as : '';
+}
+
+export class Database {
   private store: DBStore;
   private supabase: SupabaseClient | null = null;
   public isSupabaseConnected = false;
 
-  constructor() {
+  private dataDir = DATA_DIR;
+  private dbFile = DB_FILE;
+  public keyRole = 'unknown';
+  private suppressRemote = false;
+  /** Legacy fire-and-forget writers. Permanently off: every remote write goes through crm_apply. */
+  private readonly legacyRemoteWrites = false;
+  private lastFresh = 0;
+  public freshness: { okAt: number; error: string | null } = { okAt: 0, error: null };
+  private freshPromise: Promise<any> | null = null;
+
+  constructor(opts?: { dataDir?: string; supabase?: any }) {
+    if (opts?.dataDir) {
+      this.dataDir = opts.dataDir;
+      this.dbFile = path.join(opts.dataDir, 'db.json');
+    }
     this.store = this.loadStore();
-    this.initSupabase();
+    if (opts?.supabase) {
+      this.supabase = opts.supabase;
+      this.isSupabaseConnected = true;
+    } else {
+      this.initSupabase();
+    }
     this.sanitizeAndDeduplicateStore(DEFAULT_WORKSPACE_ID);
   }
 
   private loadStore(): DBStore {
     try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
+      if (!fs.existsSync(this.dataDir)) {
+        fs.mkdirSync(this.dataDir, { recursive: true });
       }
-      if (fs.existsSync(DB_FILE)) {
-        const data = fs.readFileSync(DB_FILE, 'utf-8');
+      if (fs.existsSync(this.dbFile)) {
+        const data = fs.readFileSync(this.dbFile, 'utf-8');
         const store: DBStore = JSON.parse(data);
         // Automatically purge any trial records ("Valued Client" or "9650081896")
         const trialQuoteIds = new Set(
@@ -101,43 +131,9 @@ class Database {
           }
         }
 
-        // Deduplicate existing quotations on Client Name + Phone
-        if (store.quotations && store.quotations.length > 0) {
-          const kept: Quotation[] = [];
-          const droppedIds = new Set<string>();
-
-          for (const q of store.quotations) {
-            const base = normalizeClientBaseName(q.client_name);
-            const dupIdx = kept.findIndex((k) => {
-              if (k.id === q.id) return false;
-              if (normalizeClientBaseName(k.client_name) !== base) return false;
-              if (phonesMatchOrPrefix(q.contact_number_raw || q.contact_number, k.contact_number_raw || k.contact_number)) return true;
-              if (q.quotation_date && k.quotation_date === q.quotation_date && q.quotation_price > 0 && k.quotation_price === q.quotation_price) return true;
-              return false;
-            });
-
-            if (dupIdx !== -1) {
-              const existing = kept[dupIdx];
-              const p1Len = (q.contact_number_raw || q.contact_number || '').replace(/\D/g, '').length;
-              const p2Len = (existing.contact_number_raw || existing.contact_number || '').replace(/\D/g, '').length;
-              if (p1Len > p2Len) {
-                droppedIds.add(existing.id);
-                kept[dupIdx] = q;
-              } else {
-                droppedIds.add(q.id);
-              }
-            } else {
-              kept.push(q);
-            }
-          }
-
-          if (droppedIds.size > 0) {
-            store.quotations = kept;
-            store.followups = (store.followups || []).filter((f) => !droppedIds.has(f.quotation_id));
-            store.activities = (store.activities || []).filter((a) => !a.quotation_id || !droppedIds.has(a.quotation_id));
-            storeNeedsSave = true;
-          }
-        }
+        // NOTE: the former load-time 'same client name + phone' merge was removed. It dropped the loser's
+        // follow-ups and activities and ignored price/date. sanitizeInner() below merges only identical
+        // quotations (base name + date + price) and re-points history instead of deleting it.
 
         // Clean up stale zombie followups: if a lead has a Completed follow-up, remove any stale
         // overdue follow-up created on the same or earlier date that was re-created or left behind
@@ -257,19 +253,31 @@ class Database {
 
   private saveStore(storeToSave?: DBStore) {
     try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
+      if (!fs.existsSync(this.dataDir)) {
+        fs.mkdirSync(this.dataDir, { recursive: true });
       }
-      fs.writeFileSync(DB_FILE, JSON.stringify(storeToSave || this.store, null, 2), 'utf-8');
+      fs.writeFileSync(this.dbFile, JSON.stringify(storeToSave || this.store, null, 2), 'utf-8');
     } catch (e) {
       console.error('Failed to write database file:', e);
     }
+  }
+
+  /** Test seam: attach an already-built Supabase-compatible client (used by the end-to-end tests). */
+  public useSupabaseClient(client: any) {
+    this.supabase = client;
+    this.isSupabaseConnected = true;
   }
 
   public initSupabase(url?: string, key?: string) {
     const supabaseUrl = url || process.env.SUPABASE_URL;
     const supabaseKey = key || process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
 
+    this.keyRole = 'unknown';
+    try {
+      // Only the non-secret role claim of the JWT is kept (never the key itself).
+      const payload = JSON.parse(Buffer.from(String(supabaseKey).split('.')[1] || '', 'base64url').toString('utf8'));
+      this.keyRole = String(payload.role || 'unknown');
+    } catch { /* not a JWT */ }
     if (supabaseUrl && supabaseKey && supabaseUrl.startsWith('http')) {
       try {
         this.supabase = createClient(supabaseUrl, supabaseKey, {
@@ -313,6 +321,7 @@ class Database {
   }
 
   public async syncQuotationToSupabase(q: Quotation) {
+    if (this.suppressRemote || !this.legacyRemoteWrites) return;
     if (!this.supabase || !this.isSupabaseConnected) return;
     try {
       await this.ensureWorkspaceInSupabase(q.workspace_id);
@@ -363,6 +372,7 @@ class Database {
   }
 
   public async deleteQuotationFromSupabase(id: string) {
+    if (this.suppressRemote || !this.legacyRemoteWrites) return;
     if (!this.supabase || !this.isSupabaseConnected) return;
     try {
       await this.supabase.from('followups').delete().eq('quotation_id', id);
@@ -373,6 +383,7 @@ class Database {
   }
 
   public async syncFollowUpToSupabase(f: FollowUp) {
+    if (this.suppressRemote || !this.legacyRemoteWrites) return;
     if (!this.supabase || !this.isSupabaseConnected) return;
     try {
       await this.ensureWorkspaceInSupabase(f.workspace_id);
@@ -400,6 +411,7 @@ class Database {
   }
 
   public async deleteFollowUpFromSupabase(id: string) {
+    if (this.suppressRemote || !this.legacyRemoteWrites) return;
     if (!this.supabase || !this.isSupabaseConnected) return;
     try {
       await this.supabase.from('followups').delete().eq('id', id);
@@ -409,6 +421,7 @@ class Database {
   }
 
   public async syncClientToSupabase(c: Client) {
+    if (this.suppressRemote || !this.legacyRemoteWrites) return;
     if (!this.supabase || !this.isSupabaseConnected) return;
     try {
       await this.ensureWorkspaceInSupabase(c.workspace_id);
@@ -442,6 +455,7 @@ class Database {
   }
 
   public async syncActivityToSupabase(a: Activity) {
+    if (this.suppressRemote || !this.legacyRemoteWrites) return;
     if (!this.supabase || !this.isSupabaseConnected) return;
     try {
       await this.ensureWorkspaceInSupabase(a.workspace_id);
@@ -464,6 +478,8 @@ class Database {
   }
 
   public async syncAllToSupabase(workspaceId = DEFAULT_WORKSPACE_ID) {
+    // Disabled: pushing a whole (possibly stale) local copy can overwrite newer remote state and re-create deleted rows.
+    if (!this.legacyRemoteWrites) return;
     if (!this.supabase || !this.isSupabaseConnected) return;
     try {
       await this.ensureWorkspaceInSupabase(workspaceId);
@@ -589,42 +605,28 @@ class Database {
       return false;
     }
     try {
-      const [cRes, qRes, fRes, aRes] = await Promise.all([
-        this.supabase.from('clients').select('*').eq('workspace_id', workspaceId),
-        this.supabase.from('quotations').select('*').eq('workspace_id', workspaceId),
-        this.supabase.from('followups').select('*').eq('workspace_id', workspaceId),
-        this.supabase.from('activities').select('*').eq('workspace_id', workspaceId),
+      const [cRes, qRes, fRes, aRes, ceRes] = await Promise.all([
+        this.fetchPaged('clients', workspaceId),
+        this.fetchPaged('quotations', workspaceId),
+        this.fetchPaged('followups', workspaceId),
+        this.fetchPaged('activities', workspaceId),
+        this.fetchPaged('calendar_events', workspaceId),
       ]);
+      if (ceRes.error) console.warn('[Supabase] calendar_events not loaded:', ceRes.error);
+      if (cRes.error || qRes.error || fRes.error || aRes.error) {
+        throw new Error('Supabase read failed: ' + (cRes.error || qRes.error || fRes.error || aRes.error));
+      }
 
       if (qRes.data && qRes.data.length > 0) {
         const remoteQuotes = (qRes.data as Quotation[]).filter(
           (q) => !isTrialRecord(q.client_name, q.contact_number, q.contact_number_raw)
         );
 
-        // Non-destructive MERGE: keep newer local edits (app_status, temperature, notes, phone)
-        // so Supabase hydration NEVER wipes fresh local updates or activities!
-        const localQuoteMap = new Map(this.store.quotations.map((q) => [q.id, q]));
+        // Supabase is the single source of truth. No local-newer-wins merge by string timestamp (it could pin a stale
+        // local value forever, since local copies are no longer pushed) and no local-only quote survives hydration.
         const mergedQuoteMap = new Map<string, Quotation>();
         for (const rq of remoteQuotes) {
-          const lq = localQuoteMap.get(rq.id);
-          if (lq && (lq.updated_at || '') > (rq.updated_at || '')) {
-            mergedQuoteMap.set(rq.id, {
-              ...rq,
-              ...lq,
-              source_last_seen_at: lq.source_last_seen_at || rq.source_last_seen_at || rq.source_updated_at || rq.updated_at,
-            });
-          } else {
-            mergedQuoteMap.set(rq.id, {
-              ...rq,
-              source_last_seen_at: rq.source_last_seen_at || lq?.source_last_seen_at || rq.source_updated_at || rq.updated_at,
-            });
-          }
-        }
-        // Preserve any brand-new local quotations not yet pushed to Supabase
-        for (const lq of this.store.quotations) {
-          if (lq.workspace_id === workspaceId && !mergedQuoteMap.has(lq.id) && !isTrialRecord(lq.client_name, lq.contact_number, lq.contact_number_raw)) {
-            mergedQuoteMap.set(lq.id, lq);
-          }
+          mergedQuoteMap.set(rq.id, { ...rq, source_last_seen_at: (rq as any).source_last_seen_at || rq.source_updated_at || rq.updated_at });
         }
         const mergedQuotes = Array.from(mergedQuoteMap.values());
         const validQuoteIds = new Set(mergedQuotes.map((q) => q.id));
@@ -635,54 +637,24 @@ class Database {
         );
         const clientMap = new Map<string, Client>();
         for (const rc of remoteClients) clientMap.set(rc.id, rc);
-        for (const lc of this.store.clients) {
-          if (lc.workspace_id !== workspaceId) continue;
-          const existing = clientMap.get(lc.id);
-          if (!existing || (lc.updated_at || '') > (existing.updated_at || '')) {
-            clientMap.set(lc.id, lc);
-          }
-        }
 
-        // Merge followups (keep newer local status/outcomes/notes so completions are NEVER wiped!)
+        // Follow-ups and history: Supabase is the single source of truth. Local copies are replaced,
+        // never merged, so a stale instance cannot resurrect or overwrite what another instance wrote.
         const remoteFollowups = ((fRes.data as FollowUp[]) || []).filter((f) => validQuoteIds.has(f.quotation_id));
         const followupMap = new Map<string, FollowUp>();
         for (const rf of remoteFollowups) followupMap.set(rf.id, rf);
-        for (const lf of this.store.followups) {
-          if (lf.workspace_id !== workspaceId || !validQuoteIds.has(lf.quotation_id)) continue;
-          const existing = followupMap.get(lf.id);
-          if (!existing || (lf.updated_at || '') > (existing.updated_at || '')) {
-            followupMap.set(lf.id, lf);
-          }
-        }
-
-        // Union activities by ID (NEVER drop local logged activities!)
-        const remoteActivities = (aRes.data as Activity[]) || [];
         const activityMap = new Map<string, Activity>();
-        for (const ra of remoteActivities) activityMap.set(ra.id, ra);
-        const unsyncedLocalActivities: Activity[] = [];
-        for (const la of this.store.activities) {
-          if (la.workspace_id !== workspaceId) continue;
-          if (!activityMap.has(la.id)) {
-            activityMap.set(la.id, la);
-            unsyncedLocalActivities.push(la);
-          }
-        }
+        for (const ra of (aRes.data as Activity[]) || []) activityMap.set(ra.id, ra);
 
         this.store.quotations = mergedQuotes;
         this.store.clients = Array.from(clientMap.values());
         this.store.followups = Array.from(followupMap.values());
         this.store.activities = Array.from(activityMap.values());
+        if (!ceRes.error) this.store.calendar_events = ((ceRes.data as any[]) || []).map((r) => this.calFromRemote(r));
 
         // Deduplicate, repair truncated phones, backfill stages & temperatures
         this.sanitizeAndDeduplicateStore(workspaceId);
         this.saveStore();
-
-        // Push any local-only activities back to Supabase in the background
-        if (unsyncedLocalActivities.length > 0) {
-          for (const act of unsyncedLocalActivities) {
-            this.syncActivityToSupabase(act);
-          }
-        }
 
         console.log(`[Supabase] Hydrated & merged ${this.store.quotations.length} quotations, ${this.store.clients.length} clients, ${this.store.followups.length} followups, ${this.store.activities.length} activities.`);
         return true;
@@ -732,6 +704,22 @@ class Database {
    * backfills source_last_seen_at, progresses stages for engaged leads, and scores flat temperatures.
    */
   public sanitizeAndDeduplicateStore(workspaceId = DEFAULT_WORKSPACE_ID): {
+    mergedQuotes: number;
+    mergedClients: number;
+    repairedPhones: number;
+  } {
+    // Local view only. This used to write to Supabase (including deleting duplicate quotes, which
+    // cascades to their follow-ups) from whichever instance ran it first.
+    const prev = this.suppressRemote;
+    this.suppressRemote = true;
+    try {
+      return this.sanitizeInner(workspaceId);
+    } finally {
+      this.suppressRemote = prev;
+    }
+  }
+
+  private sanitizeInner(workspaceId = DEFAULT_WORKSPACE_ID): {
     mergedQuotes: number;
     mergedClients: number;
     repairedPhones: number;
@@ -788,21 +776,13 @@ class Database {
 
       const dupIdx = keptQuotes.findIndex((k) => {
         if (k.archived_at !== q.archived_at) return false;
-        const kBase = normalizeClientBaseName(k.client_name);
-        if (!base || kBase !== base) return false;
-
-        // Exact same quote date & same price (classic partial-phone sync duplicate)
-        if (q.quotation_date === k.quotation_date && (q.quotation_price || 0) === (k.quotation_price || 0)) {
-          return true;
-        }
-        // Same base name + one phone is truncated prefix of the other + same price
-        if (
-          (q.quotation_price || 0) === (k.quotation_price || 0) &&
-          phonesMatchOrPrefix(q.contact_number_raw || q.contact_number, k.contact_number_raw || k.contact_number)
-        ) {
-          return true;
-        }
-        return false;
+        // Never merge rows at store level unless both carry the same non-empty sheet source_id: order id / source identity
+        // metadata is not persisted here, so any cross-source or identity-less merge cannot be qualified (sheet-sync stage 1 handles it).
+        if (!k.source_id || !q.source_id || k.source_id !== q.source_id) return false;
+        return isSameQuoteDuplicate(
+          { base, date: q.quotation_date, price: q.quotation_price, status: dedupeStatus(q) },
+          { base: normalizeClientBaseName(k.client_name), date: k.quotation_date, price: k.quotation_price, status: dedupeStatus(k) }
+        );
       });
 
       if (dupIdx !== -1) {
@@ -1382,7 +1362,7 @@ class Database {
     const now = new Date().toISOString();
     const newQuote: Quotation = {
       ...data,
-      id: crypto.randomUUID(),
+      id: (data as any).id || crypto.randomUUID(),
       workspace_id: workspaceId,
       created_at: now,
       updated_at: now,
@@ -1702,74 +1682,290 @@ class Database {
     return quote;
   }
 
-  // --- Follow-ups ---
-  public cleanUpDuplicateFollowUps(workspaceId = DEFAULT_WORKSPACE_ID) {
-    const today = new Date().toISOString().split('T')[0];
-    const quoteMap = new Map<string, FollowUp[]>();
-    for (const f of this.store.followups) {
-      if (f.workspace_id !== workspaceId) continue;
-      if (['Scheduled', 'Due', 'Overdue'].includes(f.status)) {
-        if (!quoteMap.has(f.quotation_id)) {
-          quoteMap.set(f.quotation_id, []);
+  // ===== Atomic, exactly-once operations (Supabase is the source of truth) =====
+  // Every follow-up/history mutation runs as: refresh affected rows from Supabase, compute the change
+  // locally, send it as ONE transactional call (crm_apply) keyed by an operation id, then refresh again.
+  // The same operation id replayed at any time returns the stored result and writes nothing.
+
+  private async fetchPaged(table: string, workspaceId: string): Promise<{ data: any[]; error: string | null }> {
+    const out: any[] = [];
+    const size = 1000;
+    for (let from = 0; ; from += size) {
+      const { data, error } = await this.supabase!
+        .from(table)
+        .select('*')
+        .eq('workspace_id', workspaceId)
+        .range(from, from + size - 1);
+      if (error) return { data: out, error: error.message || String(error) };
+      out.push(...(data || []));
+      if (!data || data.length < size) break;
+    }
+    return { data: out, error: null };
+  }
+
+  /** Replace local rows for these quotations with what Supabase holds (remote wins, nothing merged). */
+  /** Local CalendarEvent <-> the live calendar_events table. The live table has no calendar_id/html_link columns
+   *  (those two cannot be stored there: calendar_id is reconstructed as 'primary', html_link is lost across instances). */
+  private calFromRemote(r: any): CalendarEvent {
+    return {
+      id: r.id,
+      workspace_id: r.workspace_id,
+      followup_id: r.followup_id,
+      provider: (r.external_provider || 'google') as any,
+      external_event_id: r.external_event_id ?? null,
+      calendar_id: 'primary',
+      status: (r.status || 'active') as any,
+      start_at: r.start_at,
+      end_at: r.end_at,
+      html_link: null,
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+    };
+  }
+  private calToRemote(e: any, isNew: boolean): any {
+    const out: any = {};
+    for (const [k, v] of Object.entries(e)) {
+      if (k === 'provider') out.external_provider = v;
+      else if (k === 'calendar_id' || k === 'html_link') continue;
+      else out[k] = v;
+    }
+    if (isNew) {
+      const fu = this.store.followups.find((f) => f.id === e.followup_id);
+      const q = fu && this.store.quotations.find((x) => x.id === fu.quotation_id);
+      out.title = `Follow-up${q ? ': ' + q.client_name : ''}`;
+      out.external_provider = out.external_provider || 'google';
+    }
+    return out;
+  }
+
+  /** Read-only self-check used by /api/health: which role the server key has and whether the atomic-save objects exist. */
+  public async atomicSaveStatus(): Promise<{ keyRole: string; crmOpsReadable: boolean; error?: string }> {
+    if (!this.supabase || !this.isSupabaseConnected) return { keyRole: this.keyRole, crmOpsReadable: false, error: 'supabase not connected' };
+    const r = await this.supabase.from('crm_ops').select('op_id').limit(1);
+    return { keyRole: this.keyRole, crmOpsReadable: !r.error, error: r.error ? String(r.error.message || r.error.code) : undefined };
+  }
+
+  public async refreshScope(quotationIds: string[]): Promise<void> {
+    if (!this.supabase || !this.isSupabaseConnected || quotationIds.length === 0) return;
+    const ids = Array.from(new Set(quotationIds));
+    const [fRes, aRes, qRes] = await Promise.all([
+      this.supabase.from('followups').select('*').in('quotation_id', ids),
+      this.supabase.from('activities').select('*').in('quotation_id', ids),
+      this.supabase.from('quotations').select('*').in('id', ids),
+    ]);
+    const err = fRes.error || aRes.error || qRes.error;
+    if (err) throw new Error('Could not read current state from Supabase: ' + (err.message || err));
+    const idset = new Set(ids);
+    this.store.followups = this.store.followups.filter((f) => !idset.has(f.quotation_id)).concat((fRes.data as FollowUp[]) || []);
+    this.store.activities = this.store.activities.filter((a) => !a.quotation_id || !idset.has(a.quotation_id)).concat((aRes.data as Activity[]) || []);
+    for (const rq of (qRes.data as Quotation[]) || []) {
+      const i = this.store.quotations.findIndex((q) => q.id === rq.id);
+      if (i >= 0) this.store.quotations[i] = { ...this.store.quotations[i], ...rq };
+      else this.store.quotations.push(rq);
+    }
+    const fids = ((fRes.data as FollowUp[]) || []).map((f) => f.id);
+    if (fids.length) {
+      const cRes2 = await this.supabase.from('calendar_events').select('*').in('followup_id', fids);
+      if (cRes2.error) throw new Error('Could not read current state from Supabase: ' + (cRes2.error.message || cRes2.error));
+      const fset = new Set(fids);
+      this.store.calendar_events = (this.store.calendar_events || [])
+        .filter((e) => !fset.has(e.followup_id))
+        .concat(((cRes2.data as any[]) || []).map((r) => this.calFromRemote(r)));
+    }
+    this.saveStore();
+  }
+
+  /** Cheap freshness for reads: at most one full pull every few seconds, shared by concurrent requests. */
+  public async ensureFresh(workspaceId = DEFAULT_WORKSPACE_ID, maxAgeMs = 4000): Promise<void> {
+    if (!this.supabase || !this.isSupabaseConnected) return;
+    if (Date.now() - this.lastFresh < maxAgeMs) return;
+    if (!this.freshPromise) {
+      this.freshPromise = this.hydrateFromSupabase(workspaceId)
+        .then((r: any) => {
+          this.lastFresh = Date.now();
+          this.freshness = { okAt: this.lastFresh, error: null };
+        })
+        .catch((e: any) => {
+          this.freshness = { okAt: this.freshness.okAt, error: String(e?.message || e) };
+        })
+        .finally(() => {
+          this.freshPromise = null;
+        });
+    }
+    await this.freshPromise;
+  }
+
+  public async runOp<T>(
+    o: { kind: string; opId?: string; intent?: string; workspaceId?: string; quotationIds?: string[]; followupIds?: string[]; guards?: any[] },
+    mutate: () => T
+  ): Promise<{ applied: boolean; replayed: boolean; conflict?: any; result: T | null }> {
+    const ws = o.workspaceId || DEFAULT_WORKSPACE_ID;
+    if (!this.supabase || !this.isSupabaseConnected) {
+      const r = mutate();
+      this.saveStore();
+      return { applied: true, replayed: false, result: r };
+    }
+    const opId = o.opId || 'srv-' + crypto.randomUUID();
+    // A known op id replays its stored result without re-running anything (works after deletes, completion, any delay).
+    {
+      const prior = await this.supabase.from('crm_ops').select('op_id,result,intent_hash').eq('op_id', opId);
+      if (prior.error) {
+        if (!/crm_ops|does not exist|schema cache/i.test(prior.error.message || '')) {
+          throw new Error('Could not read current state from Supabase: ' + (prior.error.message || prior.error));
         }
-        quoteMap.get(f.quotation_id)!.push(f);
+        throw new Error('CRM atomic save is not installed in the database (crm_ops missing). Nothing was changed.');
+      }
+      const myHash = o.intent ? crypto.createHash('sha256').update(o.intent).digest('hex') : null;
+      if (prior.data && prior.data.length && myHash && prior.data[0].intent_hash && prior.data[0].intent_hash !== myHash) {
+        throw new Error('This request id was already used for a different request. Nothing was changed.');
+      }
+      if (prior.data && prior.data.length) {
+        const st: any = prior.data[0].result || {};
+        return { applied: !!st.applied, replayed: true, conflict: st.conflict || undefined, result: (st.result ?? null) as T | null };
       }
     }
+    const qids = new Set<string>(o.quotationIds || []);
+    if (o.followupIds && o.followupIds.length) {
+      const { data, error } = await this.supabase.from('followups').select('id,quotation_id').in('id', o.followupIds);
+      if (error) throw new Error('Could not read current state from Supabase: ' + (error.message || error));
+      for (const r of data || []) qids.add(r.quotation_id);
+    }
+    await this.refreshScope(Array.from(qids));
 
-    let cleaned = false;
-    for (const [quoteId, fList] of quoteMap.entries()) {
-      const quote = this.store.quotations.find((q) => q.id === quoteId);
-      if (
-        !quote ||
-        quote.archived_at ||
-        quote.app_status === 'Won' ||
-        quote.app_status === 'Lost' ||
-        quote.app_status === 'Cancelled'
-      ) {
-        for (const f of fList) {
-          f.status = 'Completed';
-          f.outcome = quote?.app_status === 'Won' ? 'Interested' : 'Not interested';
-          f.completed_at = f.completed_at || new Date().toISOString();
-          f.updated_at = new Date().toISOString();
-          this.syncFollowUpToSupabase(f);
-          cleaned = true;
+    const clone = <X,>(x: X): X => JSON.parse(JSON.stringify(x));
+    const before = {
+      followups: clone(this.store.followups),
+      activities: clone(this.store.activities),
+      quotations: clone(this.store.quotations),
+      clients: clone(this.store.clients),
+      calendar_events: clone(this.store.calendar_events),
+    };
+    const restore = () => {
+      this.store.followups = before.followups;
+      this.store.activities = before.activities;
+      this.store.quotations = before.quotations;
+      this.store.clients = before.clients;
+      this.store.calendar_events = before.calendar_events;
+    };
+    const diff = <R extends { id: string }>(prev: R[], next: R[]) => {
+      const pm = new Map(prev.map((r) => [r.id, JSON.stringify(r)]));
+      const nm = new Set(next.map((r) => r.id));
+      const pr = new Map(prev.map((r) => [r.id, r as any]));
+      const sparse = (r: any) => {
+        const old = pr.get(r.id);
+        if (!old) return r; // new row: full row
+        const out: any = { id: r.id };
+        for (const k of Object.keys(r)) if (JSON.stringify(r[k]) !== JSON.stringify(old[k])) out[k] = r[k];
+        out._update_only = true; // row existed at read time: never insert/resurrect it from a sparse row
+        if (old.updated_at) out._expect_updated_at = old.updated_at;
+        return out;
+      };
+      return {
+        upsert: next.filter((r) => pm.get(r.id) !== JSON.stringify(r)).map(sparse) as any[],
+        removed: prev.filter((r) => !nm.has(r.id)).map((r) => r.id),
+      };
+    };
+
+    let local: T;
+    const prevSuppress = this.suppressRemote;
+    this.suppressRemote = true;
+    try {
+      local = mutate();
+    } catch (e) {
+      restore();
+      throw e;
+    } finally {
+      this.suppressRemote = prevSuppress;
+    }
+    const fu = diff(before.followups, this.store.followups);
+    const ac = diff(before.activities, this.store.activities);
+    const qu = diff(before.quotations, this.store.quotations);
+    const cl = diff(before.clients, this.store.clients);
+    const ce = diff((before as any).calendar_events || [], (this.store as any).calendar_events || []);
+    restore(); // local stays exactly as Supabase had it until the transaction commits
+
+    const plan = {
+      workspace_id: ws,
+      guards: o.guards || [],
+      followups_upsert: fu.upsert.map((r: any) =>
+        (r as any)._update_only === undefined && ['Scheduled', 'Due', 'Overdue'].includes(r.status) ? { ...r, _skip_if_open_like: true } : r
+      ),
+      followups_delete: fu.removed,
+      quotations_delete: qu.removed,
+      activities_insert: ac.upsert,
+      quotations_upsert: qu.upsert,
+      clients_upsert: cl.upsert,
+      calendar_events_upsert: ce.upsert.map((r: any) => this.calToRemote(r, r._update_only === undefined)),
+      calendar_events_delete: ce.removed,
+      intent_hash: o.intent ? crypto.createHash('sha256').update(o.intent).digest('hex') : undefined,
+      result: JSON.parse(JSON.stringify(local === undefined ? null : local)),
+    };
+
+    let data: any = null;
+    let lastErr: any = null;
+    for (let attempt = 0; attempt < 3 && !data; attempt++) {
+      const r = await this.supabase.rpc('crm_apply', { p_op_id: opId, p_kind: o.kind, p_plan: plan });
+      if (r.error) {
+        lastErr = r.error;
+        if (/crm_stale/.test(r.error.message || '')) throw new Error('This record was changed by someone else a moment ago. Nothing was changed; reload and retry.');
+        if (r.error.code === 'PGRST202' || /could not find the function/i.test(r.error.message || '')) {
+          throw new Error('CRM atomic save is not installed in the database (crm_apply missing). Nothing was changed.');
         }
         continue;
       }
-
-      if (fList.length > 1) {
-        // Prioritize the follow-up scheduled in the future, then latest updated/created
-        fList.sort((a, b) => {
-          const aFuture = a.scheduled_date > today ? 1 : 0;
-          const bFuture = b.scheduled_date > today ? 1 : 0;
-          if (aFuture !== bFuture) return bFuture - aFuture;
-          return (b.updated_at || b.created_at || '').localeCompare(a.updated_at || a.created_at || '');
-        });
-
-        for (let i = 1; i < fList.length; i++) {
-          const oldF = fList[i];
-          oldF.status = 'Rescheduled';
-          oldF.outcome = 'Other';
-          oldF.notes = oldF.notes ? `${oldF.notes} (Superseded by newer schedule)` : 'Superseded by newer schedule';
-          oldF.completed_at = oldF.completed_at || new Date().toISOString();
-          oldF.updated_at = new Date().toISOString();
-          this.syncFollowUpToSupabase(oldF);
-          cleaned = true;
-        }
-      }
+      data = r.data;
     }
+    if (data && data.conflict && data.conflict.guard === 'op_id_reused_with_different_request') throw new Error('This request id was already used for a different request. Nothing was changed.');
+    if (!data) throw new Error('Could not save to the database. Nothing was changed: ' + (lastErr?.message || lastErr));
 
-    if (cleaned) {
-      this.saveStore();
+    const touched = new Set(qids);
+    for (const row of [...fu.upsert, ...ac.upsert]) if ((row as any).quotation_id) touched.add((row as any).quotation_id);
+    for (const q of qu.upsert) touched.add(q.id);
+    await this.refreshScope(Array.from(touched));
+    return { applied: !!data.applied, replayed: !!data.replayed, conflict: data.conflict || undefined, result: (data.result as T) ?? null, skippedFollowups: data.skipped_followups || [] } as any;
+  }
+
+  // --- Follow-ups ---
+  /** Read-only. Never writes (it used to mutate state and push to Supabase on every GET). */
+  public cleanUpDuplicateFollowUps(_workspaceId = DEFAULT_WORKSPACE_ID) {
+    return;
+  }
+
+  /** The follow-ups to show: one active follow-up per quote (the newest wins), nothing is modified. */
+  private activeViewHidden(workspaceId: string): Set<string> {
+    const today = new Date().toISOString().split('T')[0];
+    const open = new Map<string, FollowUp[]>();
+    for (const f of this.store.followups) {
+      if (f.workspace_id !== workspaceId || !['Scheduled', 'Due', 'Overdue'].includes(f.status)) continue;
+      if (!open.has(f.quotation_id)) open.set(f.quotation_id, []);
+      open.get(f.quotation_id)!.push(f);
     }
+    const hidden = new Set<string>();
+    const ms = (x?: string) => (x ? Date.parse(x) || 0 : 0);
+    for (const list of open.values()) {
+      if (list.length < 2) continue;
+      list.sort((a, b) => {
+        const af = a.scheduled_date > today ? 1 : 0;
+        const bf = b.scheduled_date > today ? 1 : 0;
+        if (af !== bf) return bf - af;
+        return ms(b.updated_at || b.created_at) - ms(a.updated_at || a.created_at);
+      });
+      for (let i = 1; i < list.length; i++) hidden.add(list[i].id);
+    }
+    return hidden;
+  }
+
+  public getAllFollowUpsRaw(workspaceId = DEFAULT_WORKSPACE_ID): FollowUp[] {
+    return this.store.followups.filter((f) => f.workspace_id === workspaceId);
   }
 
   public getFollowUps(workspaceId = DEFAULT_WORKSPACE_ID): FollowUp[] {
-    this.cleanUpDuplicateFollowUps(workspaceId);
     const today = new Date().toISOString().split('T')[0];
+    const hidden = this.activeViewHidden(workspaceId);
     return this.store.followups
       .filter((f) => {
         if (f.workspace_id !== workspaceId) return false;
+        if (hidden.has(f.id)) return false;
         const quote = this.store.quotations.find((q) => q.id === f.quotation_id);
         if (
           !quote ||
