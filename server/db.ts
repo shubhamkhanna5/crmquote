@@ -24,6 +24,7 @@ import {
   normalizePhone,
   normalizePrice,
   normalizeClientBaseName,
+  isSameQuoteDuplicate,
   phonesMatchOrPrefix,
 } from './normalizer';
 
@@ -45,6 +46,16 @@ interface DBStore {
   sync_runs: SyncRun[];
   settings: WorkspaceSettings[];
   calendar_events: CalendarEvent[];
+}
+
+// Order ids are not stored on quotations, so store-level merges can only compare the terminal outcome
+// (source status, else app status). Order-id conflicts are only checkable at sheet-sync time.
+function dedupeStatus(q: { source_status?: string | null; app_status?: string | null }): string {
+  const t = (v?: string | null) => String(v || '').trim().toUpperCase();
+  const ss = t(q.source_status);
+  if (ss === 'WON' || ss === 'LOST' || ss === 'CANCELLED' || ss === 'CANCEL') return ss;
+  const as = t(q.app_status);
+  return as === 'WON' || as === 'LOST' || as === 'CANCELLED' ? as : '';
 }
 
 export class Database {
@@ -120,43 +131,9 @@ export class Database {
           }
         }
 
-        // Deduplicate existing quotations on Client Name + Phone
-        if (store.quotations && store.quotations.length > 0) {
-          const kept: Quotation[] = [];
-          const droppedIds = new Set<string>();
-
-          for (const q of store.quotations) {
-            const base = normalizeClientBaseName(q.client_name);
-            const dupIdx = kept.findIndex((k) => {
-              if (k.id === q.id) return false;
-              if (normalizeClientBaseName(k.client_name) !== base) return false;
-              if (phonesMatchOrPrefix(q.contact_number_raw || q.contact_number, k.contact_number_raw || k.contact_number)) return true;
-              if (q.quotation_date && k.quotation_date === q.quotation_date && q.quotation_price > 0 && k.quotation_price === q.quotation_price) return true;
-              return false;
-            });
-
-            if (dupIdx !== -1) {
-              const existing = kept[dupIdx];
-              const p1Len = (q.contact_number_raw || q.contact_number || '').replace(/\D/g, '').length;
-              const p2Len = (existing.contact_number_raw || existing.contact_number || '').replace(/\D/g, '').length;
-              if (p1Len > p2Len) {
-                droppedIds.add(existing.id);
-                kept[dupIdx] = q;
-              } else {
-                droppedIds.add(q.id);
-              }
-            } else {
-              kept.push(q);
-            }
-          }
-
-          if (droppedIds.size > 0) {
-            store.quotations = kept;
-            store.followups = (store.followups || []).filter((f) => !droppedIds.has(f.quotation_id));
-            store.activities = (store.activities || []).filter((a) => !a.quotation_id || !droppedIds.has(a.quotation_id));
-            storeNeedsSave = true;
-          }
-        }
+        // NOTE: the former load-time 'same client name + phone' merge was removed. It dropped the loser's
+        // follow-ups and activities and ignored price/date. sanitizeInner() below merges only identical
+        // quotations (base name + date + price) and re-points history instead of deleting it.
 
         // Clean up stale zombie followups: if a lead has a Completed follow-up, remove any stale
         // overdue follow-up created on the same or earlier date that was re-created or left behind
@@ -799,21 +776,13 @@ export class Database {
 
       const dupIdx = keptQuotes.findIndex((k) => {
         if (k.archived_at !== q.archived_at) return false;
-        const kBase = normalizeClientBaseName(k.client_name);
-        if (!base || kBase !== base) return false;
-
-        // Exact same quote date & same price (classic partial-phone sync duplicate)
-        if (q.quotation_date === k.quotation_date && (q.quotation_price || 0) === (k.quotation_price || 0)) {
-          return true;
-        }
-        // Same base name + one phone is truncated prefix of the other + same price
-        if (
-          (q.quotation_price || 0) === (k.quotation_price || 0) &&
-          phonesMatchOrPrefix(q.contact_number_raw || q.contact_number, k.contact_number_raw || k.contact_number)
-        ) {
-          return true;
-        }
-        return false;
+        // Never merge rows that come from different sheet identities at store level: order id / source identity
+        // metadata is not persisted here, so a cross-source merge cannot be qualified (sheet-sync stage 1 handles it).
+        if (k.source_id !== q.source_id) return false;
+        return isSameQuoteDuplicate(
+          { base, date: q.quotation_date, price: q.quotation_price, status: dedupeStatus(q) },
+          { base: normalizeClientBaseName(k.client_name), date: k.quotation_date, price: k.quotation_price, status: dedupeStatus(k) }
+        );
       });
 
       if (dupIdx !== -1) {
