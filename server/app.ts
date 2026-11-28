@@ -1,4 +1,5 @@
 import express from 'express';
+import nodeCrypto from 'node:crypto';
 import { db, DEFAULT_WORKSPACE_ID } from './db';
 import { SyncService } from './syncService';
 import { formatIndianCurrency, isTrialRecord, normalizeClientBaseName } from './normalizer';
@@ -421,6 +422,56 @@ export function createExpressApp() {
         return { followup: r.followup, quotation: r.quotation };
       }
     );
+  });
+
+  // Attach a generated quote PDF reference to a quotation as one note_added activity.
+  // Stores only an opaque Drive file id plus a few validated fields. Never touches the quotation row, price,
+  // follow-ups, clients, calendar or sync state (runOp diffs and inserts only the new activity row).
+  // Fail-closed: disabled (503) unless QUOTE_PDF_WRITE_KEY is set; the caller must send the same value in
+  // the x-quote-pdf-key header. Idempotent: an existing quote_pdf activity with the same drive_file_id on the
+  // same quotation is returned as-is (200, existing: true) and nothing is written. At most 5 per quotation.
+  apiRouter.post('/quotations/:id/quote-pdf', (req, res) => {
+    const configured = process.env.QUOTE_PDF_WRITE_KEY || '';
+    if (configured.length < 24) return res.status(503).json({ error: 'Quote PDF attachment is not enabled' });
+    const supplied = String(req.header('x-quote-pdf-key') || '');
+    const a = Buffer.from(supplied);
+    const b = Buffer.from(configured);
+    if (a.length !== b.length || !nodeCrypto.timingSafeEqual(a, b)) return res.status(401).json({ error: 'Not allowed' });
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, any>;
+    const allowed = ['drive_file_id', 'ast_ref', 'generated_at', 'calc_price', 'crm_price_at_generation', 'calc_model'];
+    if (Object.keys(body).some((k) => !allowed.includes(k))) return res.status(400).json({ error: 'Unknown field' });
+    const { drive_file_id, ast_ref, generated_at, calc_price, crm_price_at_generation, calc_model } = body;
+    const int = (v: any) => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 1_000_000_000;
+    if (typeof drive_file_id !== 'string' || !/^[A-Za-z0-9_-]{20,100}$/.test(drive_file_id)) return res.status(400).json({ error: 'Invalid drive_file_id' });
+    if (typeof ast_ref !== 'string' || !/^AST-\d{4}-\d{4}-[BSM]$/.test(ast_ref)) return res.status(400).json({ error: 'Invalid ast_ref' });
+    const validDay = (v: any) => {
+      const m = typeof v === 'string' ? /^(\d{4})-(\d{2})-(\d{2})(T00:00:00(\.0+)?Z)?$/.exec(v) : null;
+      if (!m) return false;
+      const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
+      return d.getUTCFullYear() === +m[1] && d.getUTCMonth() === +m[2] - 1 && d.getUTCDate() === +m[3];
+    };
+    if (!validDay(generated_at)) return res.status(400).json({ error: 'Invalid generated_at' });
+    if (!int(calc_price) || !int(crm_price_at_generation)) return res.status(400).json({ error: 'Invalid price' });
+    if (!['aston', 'steela', 'move'].includes(calc_model)) return res.status(400).json({ error: 'Invalid calc_model' });
+
+    return runRoute(req, res, { kind: 'quotation.quote_pdf', quotationIds: [req.params.id], notFound: 'Quotation not found' }, () => {
+      if (!db.getQuotationById(req.params.id, DEFAULT_WORKSPACE_ID)) return null;
+      const prior = db
+        .getActivitiesByQuotationId(req.params.id, DEFAULT_WORKSPACE_ID)
+        .filter((x) => x.metadata && x.metadata.kind === 'quote_pdf');
+      const same = prior.find((x) => x.metadata!.drive_file_id === drive_file_id);
+      if (same) return { activity: same, existing: true };
+      if (prior.length >= 5) throw new Error('Too many quote PDFs on this quotation');
+      const act = db.addActivity({
+        workspace_id: DEFAULT_WORKSPACE_ID,
+        quotation_id: req.params.id,
+        activity_type: 'note_added',
+        description: `Calculator quote PDF attached (${ast_ref}), newly generated ${generated_at.slice(0, 10)}`,
+        metadata: { kind: 'quote_pdf', drive_file_id, ast_ref, generated_at, calc_price, crm_price_at_generation, calc_model },
+      } as any);
+      return { activity: act, existing: false };
+    });
   });
 
   // Archive Quotation (Soft Delete / Dismiss)
@@ -901,3 +952,4 @@ export function createExpressApp() {
 
   return app;
 }
+

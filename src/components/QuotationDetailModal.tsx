@@ -33,6 +33,7 @@ import { formatIndianCurrency } from '../../server/normalizer';
 import { parsePoolDimensions, formatPoolSize } from '../utils/poolUtils';
 import { useToast } from './Toast';
 import { RecordActionModal } from './RecordActionModal';
+import { QuotePdfCard } from './QuotePdfCard';
 import {
   isGoogleCalendarConnected,
   syncFollowUpToGoogleCalendar,
@@ -593,6 +594,8 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
               </button>
             </div>
 
+            <QuotePdfCard activities={data.activities} crmPrice={q.quotation_price} />
+
             {/* Always-Visible Activity & Follow-Up History */}
             <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3 shadow-2xs">
               <div className="flex items-center justify-between">
@@ -962,3 +965,4 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
     </div>
   );
 };
+
