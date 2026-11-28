@@ -776,9 +776,9 @@ export class Database {
 
       const dupIdx = keptQuotes.findIndex((k) => {
         if (k.archived_at !== q.archived_at) return false;
-        // Never merge rows that come from different sheet identities at store level: order id / source identity
-        // metadata is not persisted here, so a cross-source merge cannot be qualified (sheet-sync stage 1 handles it).
-        if (k.source_id !== q.source_id) return false;
+        // Never merge rows at store level unless both carry the same non-empty sheet source_id: order id / source identity
+        // metadata is not persisted here, so any cross-source or identity-less merge cannot be qualified (sheet-sync stage 1 handles it).
+        if (!k.source_id || !q.source_id || k.source_id !== q.source_id) return false;
         return isSameQuoteDuplicate(
           { base, date: q.quotation_date, price: q.quotation_price, status: dedupeStatus(q) },
           { base: normalizeClientBaseName(k.client_name), date: k.quotation_date, price: k.quotation_price, status: dedupeStatus(k) }
