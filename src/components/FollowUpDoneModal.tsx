@@ -247,6 +247,7 @@ export const FollowUpDoneModal: React.FC<FollowUpDoneModalProps> = ({
     (quotation?.temperature || followup?.quotation?.temperature || 'warm') as Temperature
   );
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const inFlight0 = React.useRef(false);
 
   // Close on Escape key (capture phase so focused inputs/dropdowns cannot swallow it)
   useEffect(() => {
@@ -352,6 +353,8 @@ export const FollowUpDoneModal: React.FC<FollowUpDoneModalProps> = ({
     e.preventDefault();
     if (!selectedOutcome || isSubmitting) return;
 
+    if (inFlight0.current) return;
+    inFlight0.current = true;
     setIsSubmitting(true);
     try {
       const finalTemp = selectedOutcome === 'Not interested' ? 'cold' : temperature;
@@ -376,6 +379,7 @@ export const FollowUpDoneModal: React.FC<FollowUpDoneModalProps> = ({
     } catch (err: any) {
       showToast(err.message || 'Failed to complete follow-up', 'error');
     } finally {
+      inFlight0.current = false;
       setIsSubmitting(false);
     }
   };
