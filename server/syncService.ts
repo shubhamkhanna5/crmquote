@@ -12,6 +12,7 @@ import {
   calculateQuotationAgeDays,
   isTrialRecord,
   normalizeClientBaseName,
+  isSameQuoteDuplicate,
   phonesMatchOrPrefix,
 } from './normalizer';
 import { SyncRun, Quotation, Temperature, AppStatus } from './types';
@@ -178,6 +179,8 @@ export class SyncService {
         quotationDate: string;
         quotationPrice: number;
         poolDimensions: string;
+        sourceStatus: string;
+        orderId: string;
         rowIdx: number;
       }> = [];
 
@@ -251,7 +254,7 @@ export class SyncService {
           const quotationPrice = normalizePrice(rawPrice);
           const phoneObj = normalizePhone(rawContact);
 
-          // User request: Don't show "Valued Client" or anyone with 9650081896 in the contact number as they are just trials
+          // Trial filter (origin of this rule unverified: a code comment, not recorded user evidence): don't show "Valued Client" or anyone with 9650081896 in the contact number as they are just trials
           if (isTrialRecord(clientName, phoneObj.normalized, phoneObj.raw)) {
             skippedRows.push({
               row_number: i + 1,
@@ -286,23 +289,19 @@ export class SyncService {
             mappedAppStatus = 'Cancelled';
           }
 
-          // Deduplication on Client Name + Phone (User Request #6)
+          // Same-quotation dedupe. Origin: agent audit item 6 of Sep 29 2026 (agent-authored, not an explicit user instruction).
+          // Merges only identical quotations (name + date + price + outcome + order id); a shared phone alone never merges.
           const baseName = normalizeClientBaseName(clientName);
+          const incomingOrderId = normalizeText(row['OrderId'] || row['order_id'] || '');
           const dupIdx = keptQuotes.findIndex((k) => {
             if (k.sourceId === sourceId) return false;
             const kBase = normalizeClientBaseName(k.clientName);
             if (kBase !== baseName) return false;
-            if (phonesMatchOrPrefix(phoneObj.raw, k.phoneRaw)) return true;
-            // Ayush Dubey case: same name, exact same quotation date and price
-            if (
-              quotationDate &&
-              k.quotationDate === quotationDate &&
-              quotationPrice > 0 &&
-              k.quotationPrice === quotationPrice
-            ) {
-              return true;
-            }
-            return false;
+            // Same quotation only when base name, date and price all match (a shared phone alone is not enough)
+            return isSameQuoteDuplicate(
+              { base: baseName, date: quotationDate, price: quotationPrice, status: sourceStatus, orderId: incomingOrderId },
+              { base: kBase, date: k.quotationDate, price: k.quotationPrice, status: k.sourceStatus, orderId: k.orderId }
+            );
           });
 
           if (dupIdx !== -1) {
@@ -329,6 +328,8 @@ export class SyncService {
                 quotationDate,
                 quotationPrice,
                 poolDimensions,
+                sourceStatus,
+                orderId: incomingOrderId,
                 rowIdx: i,
               };
             } else {
@@ -353,6 +354,8 @@ export class SyncService {
               quotationDate,
               quotationPrice,
               poolDimensions,
+              sourceStatus,
+              orderId: incomingOrderId,
               rowIdx: i,
             });
           }
