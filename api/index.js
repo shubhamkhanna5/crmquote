@@ -1,5 +1,6 @@
 // server/app.ts
 import express from "express";
+import nodeCrypto from "node:crypto";
 
 // server/db.ts
 import fs from "fs";
@@ -2322,7 +2323,7 @@ var db = new Database();
 import { createHash } from "node:crypto";
 import Papa from "papaparse";
 
-// ../crm/src/utils/locationUtils.ts
+// src/utils/locationUtils.ts
 var CITY_KEYWORDS = [
   {
     label: "Delhi NCR",
@@ -4015,6 +4016,45 @@ function createExpressApp() {
         return { followup: r.followup, quotation: r.quotation };
       }
     );
+  });
+  apiRouter.post("/quotations/:id/quote-pdf", (req, res) => {
+    const configured = process.env.QUOTE_PDF_WRITE_KEY || "";
+    if (configured.length < 24) return res.status(503).json({ error: "Quote PDF attachment is not enabled" });
+    const supplied = String(req.header("x-quote-pdf-key") || "");
+    const a = Buffer.from(supplied);
+    const b = Buffer.from(configured);
+    if (a.length !== b.length || !nodeCrypto.timingSafeEqual(a, b)) return res.status(401).json({ error: "Not allowed" });
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const allowed = ["drive_file_id", "ast_ref", "generated_at", "calc_price", "crm_price_at_generation", "calc_model"];
+    if (Object.keys(body).some((k) => !allowed.includes(k))) return res.status(400).json({ error: "Unknown field" });
+    const { drive_file_id, ast_ref, generated_at, calc_price, crm_price_at_generation, calc_model } = body;
+    const int = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 1e9;
+    if (typeof drive_file_id !== "string" || !/^[A-Za-z0-9_-]{20,100}$/.test(drive_file_id)) return res.status(400).json({ error: "Invalid drive_file_id" });
+    if (typeof ast_ref !== "string" || !/^AST-\d{4}-\d{4}-[BSM]$/.test(ast_ref)) return res.status(400).json({ error: "Invalid ast_ref" });
+    const validDay = (v) => {
+      const m = typeof v === "string" ? /^(\d{4})-(\d{2})-(\d{2})(T00:00:00(\.0+)?Z)?$/.exec(v) : null;
+      if (!m) return false;
+      const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
+      return d.getUTCFullYear() === +m[1] && d.getUTCMonth() === +m[2] - 1 && d.getUTCDate() === +m[3];
+    };
+    if (!validDay(generated_at)) return res.status(400).json({ error: "Invalid generated_at" });
+    if (!int(calc_price) || !int(crm_price_at_generation)) return res.status(400).json({ error: "Invalid price" });
+    if (!["aston", "steela", "move"].includes(calc_model)) return res.status(400).json({ error: "Invalid calc_model" });
+    return runRoute(req, res, { kind: "quotation.quote_pdf", quotationIds: [req.params.id], notFound: "Quotation not found" }, () => {
+      if (!db.getQuotationById(req.params.id, DEFAULT_WORKSPACE_ID)) return null;
+      const prior = db.getActivitiesByQuotationId(req.params.id, DEFAULT_WORKSPACE_ID).filter((x) => x.metadata && x.metadata.kind === "quote_pdf");
+      const same = prior.find((x) => x.metadata.drive_file_id === drive_file_id);
+      if (same) return { activity: same, existing: true };
+      if (prior.length >= 5) throw new Error("Too many quote PDFs on this quotation");
+      const act = db.addActivity({
+        workspace_id: DEFAULT_WORKSPACE_ID,
+        quotation_id: req.params.id,
+        activity_type: "note_added",
+        description: `Calculator quote PDF attached (${ast_ref}), newly generated ${generated_at.slice(0, 10)}`,
+        metadata: { kind: "quote_pdf", drive_file_id, ast_ref, generated_at, calc_price, crm_price_at_generation, calc_model }
+      });
+      return { activity: act, existing: false };
+    });
   });
   apiRouter.post("/quotations/:id/archive", (req, res) => {
     return runRoute(
