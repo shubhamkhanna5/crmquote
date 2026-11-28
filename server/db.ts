@@ -729,26 +729,31 @@ export class Database {
     let mergedClients = 0;
     let repairedPhones = 0;
 
-    // 1. Collect best known valid 10-digit phone per normalized client base name
-    const bestPhoneByBaseName = new Map<string, { display: string; raw: string }>();
+    // 1. Collect valid phones per existing client_id relationship.
+    //    v6 (final criterion): a truncated/invalid phone is filled only from the SAME client_id (the client row and the
+    //    quotes already linked to it), and only when all valid phones recorded for that client_id are one single number.
+    //    A name, even an identical one, never links two different client_ids. Otherwise the stored value and raw are kept.
+    const phoneDonors = new Map<string, Map<string, { display: string; raw: string }>>();
+    const addDonor = (clientId: string | undefined | null, rawPhone: string | undefined | null) => {
+      if (!clientId) return;
+      const p = normalizePhone(rawPhone);
+      if (!isValidPhone(p.normalized)) return;
+      if (!phoneDonors.has(clientId)) phoneDonors.set(clientId, new Map());
+      const m = phoneDonors.get(clientId)!;
+      if (!m.has(p.normalized)) m.set(p.normalized, { display: p.display || p.normalized, raw: p.raw });
+    };
     for (const q of this.store.quotations) {
       if (q.workspace_id !== workspaceId) continue;
-      const base = normalizeClientBaseName(q.client_name);
-      if (!base) continue;
-      const p = normalizePhone(q.contact_number || q.contact_number_raw);
-      if (isValidPhone(p.normalized)) {
-        bestPhoneByBaseName.set(base, { display: p.display || p.normalized, raw: p.raw });
-      }
+      addDonor(q.client_id, q.contact_number || q.contact_number_raw);
     }
     for (const c of this.store.clients) {
       if (c.workspace_id !== workspaceId) continue;
-      const base = normalizeClientBaseName(c.name);
-      if (!base || bestPhoneByBaseName.has(base)) continue;
-      const p = normalizePhone(c.phone || c.contact_number_raw);
-      if (isValidPhone(p.normalized)) {
-        bestPhoneByBaseName.set(base, { display: p.display || p.normalized, raw: p.raw });
-      }
+      addDonor(c.id, c.phone || c.contact_number_raw);
     }
+    const uniqueDonorFor = (clientId?: string | null): { display: string; raw: string } | undefined => {
+      const m = clientId ? phoneDonors.get(clientId) : undefined;
+      return m && m.size === 1 ? [...m.values()][0] : undefined;
+    };
 
     // 2. Deduplicate identical quotations (same client base name + same date + same price,
     //    OR same client base name + matching/prefix phone + same price)
@@ -857,15 +862,12 @@ export class Database {
       const base = normalizeClientBaseName(q.client_name);
 
       if (!isValidPhone(q.contact_number)) {
-        const best = base ? bestPhoneByBaseName.get(base) : undefined;
-        if (best) {
+        // Only a unique same-client_id donor may fill it. Otherwise the stored value (including a truncated
+        // raw/display value) is left as it is, never cleared and never taken from a different person.
+        const best = uniqueDonorFor(q.client_id);
+        if (best && (q.contact_number || '') !== best.display) {
           q.contact_number = best.display;
           q.contact_number_raw = best.raw;
-          repairedPhones++;
-          changed = true;
-        } else if (q.contact_number && q.contact_number.trim() !== '') {
-          // Clear truncated garbage like "+919592" or "+91789" so UI shows missing phone cleanly
-          q.contact_number = '';
           repairedPhones++;
           changed = true;
         }
@@ -889,42 +891,19 @@ export class Database {
 
       // Repair client's own phone first
       if (!isValidPhone(c.phone)) {
-        const best = base ? bestPhoneByBaseName.get(base) : undefined;
-        if (best) {
+        // Unique same-client_id donor only; otherwise leave the stored value untouched (no clearing).
+        const best = uniqueDonorFor(c.id);
+        if (best && c.phone !== best.display) {
           c.phone = best.display;
           c.contact_number_raw = best.raw;
           changed = true;
-        } else if (c.phone && c.phone.trim() !== '') {
-          c.phone = '';
-          changed = true;
         }
       }
 
-      const existingIdx = keptClients.findIndex((k) => {
-        const kBase = normalizeClientBaseName(k.name);
-        if (base && kBase && base === kBase) return true;
-        if (isValidPhone(c.phone) && isValidPhone(k.phone) && phonesMatchOrPrefix(c.phone, k.phone)) {
-          return true;
-        }
-        return false;
-      });
-
-      if (existingIdx !== -1) {
-        const existing = keptClients[existingIdx];
-        if (!isValidPhone(existing.phone) && isValidPhone(c.phone)) {
-          existing.phone = c.phone;
-          existing.contact_number_raw = c.contact_number_raw;
-        }
-        if (!existing.location && c.location) existing.location = c.location;
-        if (c.notes && (!existing.notes || !existing.notes.includes(c.notes))) {
-          existing.notes = existing.notes ? `${existing.notes}\n${c.notes}` : c.notes;
-        }
-        dupClientMap.set(c.id, existing.id);
-        mergedClients++;
-        changed = true;
-      } else {
-        keptClients.push(c);
-      }
+      // v5: clients are never merged at load time. The former rule merged on a short normalized name or a
+      // loose phone prefix / last-8 match, which attached quotes to a different person's client row in memory
+      // (and could be written back on the next quote save). Every client row and every quote client_id stays as stored.
+      keptClients.push(c);
     }
 
     if (dupClientMap.size > 0) {
