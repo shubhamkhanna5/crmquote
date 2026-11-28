@@ -827,25 +827,27 @@ var Database = class {
     let mergedQuotes = 0;
     let mergedClients = 0;
     let repairedPhones = 0;
-    const bestPhoneByBaseName = /* @__PURE__ */ new Map();
+    const phoneDonors = /* @__PURE__ */ new Map();
+    const addDonor = (clientId, rawPhone) => {
+      if (!clientId) return;
+      const p = normalizePhone(rawPhone);
+      if (!isValidPhone(p.normalized)) return;
+      if (!phoneDonors.has(clientId)) phoneDonors.set(clientId, /* @__PURE__ */ new Map());
+      const m = phoneDonors.get(clientId);
+      if (!m.has(p.normalized)) m.set(p.normalized, { display: p.display || p.normalized, raw: p.raw });
+    };
     for (const q of this.store.quotations) {
       if (q.workspace_id !== workspaceId) continue;
-      const base = normalizeClientBaseName(q.client_name);
-      if (!base) continue;
-      const p = normalizePhone(q.contact_number || q.contact_number_raw);
-      if (isValidPhone(p.normalized)) {
-        bestPhoneByBaseName.set(base, { display: p.display || p.normalized, raw: p.raw });
-      }
+      addDonor(q.client_id, q.contact_number || q.contact_number_raw);
     }
     for (const c of this.store.clients) {
       if (c.workspace_id !== workspaceId) continue;
-      const base = normalizeClientBaseName(c.name);
-      if (!base || bestPhoneByBaseName.has(base)) continue;
-      const p = normalizePhone(c.phone || c.contact_number_raw);
-      if (isValidPhone(p.normalized)) {
-        bestPhoneByBaseName.set(base, { display: p.display || p.normalized, raw: p.raw });
-      }
+      addDonor(c.id, c.phone || c.contact_number_raw);
     }
+    const uniqueDonorFor = (clientId) => {
+      const m = clientId ? phoneDonors.get(clientId) : void 0;
+      return m && m.size === 1 ? [...m.values()][0] : void 0;
+    };
     const wsQuotes = this.store.quotations.filter((q) => q.workspace_id === workspaceId);
     const otherQuotes = this.store.quotations.filter((q) => q.workspace_id !== workspaceId);
     const scoreQuotation = (q) => {
@@ -930,14 +932,10 @@ ${loser.internal_notes}` : loser.internal_notes;
       if (q.workspace_id !== workspaceId) continue;
       const base = normalizeClientBaseName(q.client_name);
       if (!isValidPhone(q.contact_number)) {
-        const best = base ? bestPhoneByBaseName.get(base) : void 0;
-        if (best) {
+        const best = uniqueDonorFor(q.client_id);
+        if (best && (q.contact_number || "") !== best.display) {
           q.contact_number = best.display;
           q.contact_number_raw = best.raw;
-          repairedPhones++;
-          changed = true;
-        } else if (q.contact_number && q.contact_number.trim() !== "") {
-          q.contact_number = "";
           repairedPhones++;
           changed = true;
         }
@@ -955,41 +953,14 @@ ${loser.internal_notes}` : loser.internal_notes;
       if (isTrialRecord(c.name, c.phone, c.contact_number_raw)) continue;
       const base = normalizeClientBaseName(c.name);
       if (!isValidPhone(c.phone)) {
-        const best = base ? bestPhoneByBaseName.get(base) : void 0;
-        if (best) {
+        const best = uniqueDonorFor(c.id);
+        if (best && c.phone !== best.display) {
           c.phone = best.display;
           c.contact_number_raw = best.raw;
           changed = true;
-        } else if (c.phone && c.phone.trim() !== "") {
-          c.phone = "";
-          changed = true;
         }
       }
-      const existingIdx = keptClients.findIndex((k) => {
-        const kBase = normalizeClientBaseName(k.name);
-        if (base && kBase && base === kBase) return true;
-        if (isValidPhone(c.phone) && isValidPhone(k.phone) && phonesMatchOrPrefix(c.phone, k.phone)) {
-          return true;
-        }
-        return false;
-      });
-      if (existingIdx !== -1) {
-        const existing = keptClients[existingIdx];
-        if (!isValidPhone(existing.phone) && isValidPhone(c.phone)) {
-          existing.phone = c.phone;
-          existing.contact_number_raw = c.contact_number_raw;
-        }
-        if (!existing.location && c.location) existing.location = c.location;
-        if (c.notes && (!existing.notes || !existing.notes.includes(c.notes))) {
-          existing.notes = existing.notes ? `${existing.notes}
-${c.notes}` : c.notes;
-        }
-        dupClientMap.set(c.id, existing.id);
-        mergedClients++;
-        changed = true;
-      } else {
-        keptClients.push(c);
-      }
+      keptClients.push(c);
     }
     if (dupClientMap.size > 0) {
       for (const q of this.store.quotations) {
@@ -2351,7 +2322,7 @@ var db = new Database();
 import { createHash } from "node:crypto";
 import Papa from "papaparse";
 
-// src/utils/locationUtils.ts
+// ../crm/src/utils/locationUtils.ts
 var CITY_KEYWORDS = [
   {
     label: "Delhi NCR",
