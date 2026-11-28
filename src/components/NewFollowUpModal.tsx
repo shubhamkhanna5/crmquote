@@ -38,6 +38,7 @@ export const NewFollowUpModal: React.FC<NewFollowUpModalProps> = ({
   const [type, setType] = useState<FollowUpType>('Call');
   const [notes, setNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const inFlight0 = React.useRef(false);
 
   // Close on Escape key (capture phase)
   useEffect(() => {
@@ -57,6 +58,8 @@ export const NewFollowUpModal: React.FC<NewFollowUpModalProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!quotationId || !date) return;
+    if (inFlight0.current) return;
+    inFlight0.current = true;
     setIsSubmitting(true);
     try {
       await onSave({
@@ -70,6 +73,7 @@ export const NewFollowUpModal: React.FC<NewFollowUpModalProps> = ({
     } catch (err: any) {
       showToast(err.message || 'Failed to schedule follow-up', 'error');
     } finally {
+      inFlight0.current = false;
       setIsSubmitting(false);
     }
   };
