@@ -115,6 +115,7 @@ export const NewQuotationModal: React.FC<NewQuotationModalProps> = ({
   const [followUpNotes, setFollowUpNotes] = useState('');
 
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const inFlight0 = React.useRef(false);
   const [clientSearch, setClientSearch] = useState('');
   const [showClientDropdown, setShowClientDropdown] = useState(false);
 
@@ -206,6 +207,8 @@ export const NewQuotationModal: React.FC<NewQuotationModalProps> = ({
     const priceNum = parseFloat(quotationPrice.replace(/[^0-9.]/g, '')) || 0;
     const finalPoolType = poolType === 'Custom Pool' ? (customPoolType.trim() || 'Custom Pool') : poolType;
 
+    if (inFlight0.current) return;
+    inFlight0.current = true;
     setIsSubmitting(true);
     try {
       const payload = {
@@ -258,6 +261,7 @@ export const NewQuotationModal: React.FC<NewQuotationModalProps> = ({
     } catch (err: any) {
       showToast(err.message || 'Failed to create quotation', 'error');
     } finally {
+      inFlight0.current = false;
       setIsSubmitting(false);
     }
   };
