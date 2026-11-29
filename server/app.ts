@@ -810,18 +810,18 @@ export function createExpressApp() {
   });
 
   // Sync Status & Trigger (PRD Section 63 & 64)
-  apiRouter.get('/sync/status', (req, res) => {
+  apiRouter.get('/sync/status', async (req, res) => {
     try {
-      const status = db.getSyncStatus(DEFAULT_WORKSPACE_ID);
+      const status = await db.getSyncStatus(DEFAULT_WORKSPACE_ID);
       res.json(status);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
   });
 
-  apiRouter.get('/sync/history', (req, res) => {
+  apiRouter.get('/sync/history', async (req, res) => {
     try {
-      const history = db.getSyncHistory(DEFAULT_WORKSPACE_ID);
+      const history = await db.getSyncHistory(DEFAULT_WORKSPACE_ID);
       res.json(history);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
