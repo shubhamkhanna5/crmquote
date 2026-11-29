@@ -51,7 +51,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const { showToast } = useToast();
   const [sheetId, setSheetId] = useState(settings.sheet_id);
   const [sheetGid, setSheetGid] = useState(settings.sheet_gid);
-  const [autoSync, setAutoSync] = useState(settings.auto_sync_interval);
+  // Interval setting is inert (no automatic timer exists); the control below is fixed to Manual only.
+  const autoSync = 'manual' as const;
   const [followupDays, setFollowupDays] = useState(settings.followup_days);
   const [defaultTime, setDefaultTime] = useState(settings.default_time);
 
@@ -446,15 +447,11 @@ CREATE TABLE IF NOT EXISTS public.followups (
                 Auto-Sync Interval
               </label>
               <select
-                value={autoSync}
-                onChange={(e) => setAutoSync(e.target.value as any)}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                value="manual"
+                disabled
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-500 cursor-not-allowed"
               >
                 <option value="manual">Manual only</option>
-                <option value="15m">Every 15 minutes</option>
-                <option value="30m">Every 30 minutes</option>
-                <option value="1h">Every 1 hour</option>
-                <option value="4h">Every 4 hours</option>
               </select>
               <p id="auto-sync-truth-note" className="mt-1 text-[11px] text-amber-400">
                 This app does not run an automatic sync timer from this setting, whatever it is set to. Use Sync Now to pull from Google Sheets.
