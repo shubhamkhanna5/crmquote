@@ -1170,15 +1170,20 @@ ${loser.internal_notes}` : loser.internal_notes;
       };
       this.store.clients.push(client);
     } else {
+      let changed = false;
       if (!isValidPhone(client.phone) && safePhone) {
         client.phone = safePhone;
+        changed = true;
       }
       if (clientData.contact_number_raw && !client.contact_number_raw) {
         client.contact_number_raw = clientData.contact_number_raw;
+        changed = true;
       }
       if (!client.location && clientData.location) {
         client.location = clientData.location;
+        changed = true;
       }
+      if (!changed) return client;
       client.updated_at = now;
     }
     this.saveStore();
@@ -1682,6 +1687,10 @@ ${loser.internal_notes}` : loser.internal_notes;
     const cl = diff(before.clients, this.store.clients);
     const ce = diff(before.calendar_events || [], this.store.calendar_events || []);
     restore();
+    const emptyPlan = !fu.upsert.length && !fu.removed.length && !ac.upsert.length && !qu.upsert.length && !qu.removed.length && !cl.upsert.length && !ce.upsert.length && !ce.removed.length;
+    if (emptyPlan) {
+      return { applied: true, replayed: false, result: local === void 0 ? null : local };
+    }
     const plan = {
       workspace_id: ws,
       guards: o.guards || [],
@@ -1718,6 +1727,12 @@ ${loser.internal_notes}` : loser.internal_notes;
     for (const row of [...fu.upsert, ...ac.upsert]) if (row.quotation_id) touched.add(row.quotation_id);
     for (const q of qu.upsert) touched.add(q.id);
     await this.refreshScope(Array.from(touched));
+    const touchedClientIds = /* @__PURE__ */ new Set([...cl.upsert.map((r) => r.id), ...cl.removed]);
+    if (touchedClientIds.size) {
+      const cRes = await this.supabase.from("clients").select("*").in("id", Array.from(touchedClientIds));
+      if (cRes.error) throw new Error("Could not read current state from Supabase: " + (cRes.error.message || cRes.error));
+      this.store.clients = this.store.clients.filter((c) => !touchedClientIds.has(c.id)).concat(cRes.data || []);
+    }
     return { applied: !!data.applied, replayed: !!data.replayed, conflict: data.conflict || void 0, result: data.result ?? null, skippedFollowups: data.skipped_followups || [] };
   }
   // --- Follow-ups ---
@@ -3331,7 +3346,51 @@ var SyncService = class {
       const now = (/* @__PURE__ */ new Date()).toISOString();
       const todayStr = now.split("T")[0];
       const seenSourceIds = /* @__PURE__ */ new Set();
-      const keptQuotes = [];
+      const dedupeLosers = /* @__PURE__ */ new Map();
+      {
+        const termOf = (st) => {
+          const u = String(st || "").trim().toUpperCase();
+          return u === "WON" || u === "LOST" || u === "CANCELLED" || u === "CANCEL" ? u === "CANCEL" ? "CANCELLED" : u : "";
+        };
+        const groups = /* @__PURE__ */ new Map();
+        for (let j = 0; j < rows.length; j++) {
+          const r = rows[j];
+          let rId = r[colMap["id"]];
+          let rName = r[colMap["Client Name"]];
+          let rContact = r[colMap["Contact Number"]];
+          let rPrice = r[colMap["Quotation Price"]];
+          const rDims = r[colMap["Pool Dimensions"]];
+          if (!rName && rId && typeof rId === "string" && rId.includes("_")) {
+            const parts = rId.split("_");
+            rName = parts[0];
+            if (!rContact && parts[1]) rContact = parts[1];
+          }
+          if (!rPrice && rDims && /^\d+$/.test(String(rDims).trim())) rPrice = rDims;
+          const sid = normalizeText(rId);
+          const nm = normalizeText(rName);
+          if (!sid || !nm) continue;
+          const ph = normalizePhone(rContact);
+          if (isTrialRecord(nm, ph.normalized, ph.raw)) continue;
+          if (/^test[\s-]*only\b/i.test(nm)) continue;
+          const date = normalizeDate(r[colMap["Timestamp"]]);
+          const price = normalizePrice(rPrice);
+          if (!date || !(Number(price) > 0)) continue;
+          const key = [normalizeClientBaseName(nm), date, String(price), termOf(normalizeText(r[colMap["Status"]]) || "SENT"), normalizeText(r["OrderId"] || r["order_id"] || "")].join("|");
+          if (!groups.has(key)) groups.set(key, []);
+          groups.get(key).push({ sourceId: sid, clientName: nm, phoneRaw: ph.raw, phoneDisplay: ph.display || ph.normalized });
+        }
+        for (const g of groups.values()) {
+          if (g.length < 2) continue;
+          let win = g[0];
+          for (const cand of g.slice(1)) {
+            if (cand.phoneRaw.replace(/\D/g, "").length > win.phoneRaw.replace(/\D/g, "").length) win = cand;
+          }
+          for (const cand of g) {
+            if (cand === win) continue;
+            dedupeLosers.set(cand.sourceId, { winnerName: win.clientName, winnerPhone: win.phoneDisplay || win.phoneRaw });
+          }
+        }
+      }
       const followupDaysConfig = (settings.followup_days || "3,7,14,21,30").split(",").map((n) => parseInt(n.trim(), 10)).filter((n) => !isNaN(n) && n > 0);
       const defaultTime = settings.default_time || "10:30";
       for (let i = 0; i < rows.length; i++) {
@@ -3384,6 +3443,17 @@ var SyncService = class {
           const sheetFollowUpDate = rawFollowUpDate && String(rawFollowUpDate).trim() ? normalizeOptionalDate(rawFollowUpDate) : null;
           const quotationPrice = normalizePrice(rawPrice);
           const phoneObj = normalizePhone(rawContact);
+          if (/^test[\s-]*only\b/i.test(clientName)) {
+            skippedRows.push({
+              row_number: i + 1,
+              source_id: sourceId,
+              client_name: clientName,
+              contact_number: phoneObj.display || phoneObj.raw,
+              reason: 'Test record (row declares "TEST ONLY" in its name); not imported',
+              raw: row
+            });
+            continue;
+          }
           if (isTrialRecord(clientName, phoneObj.normalized, phoneObj.raw)) {
             skippedRows.push({
               row_number: i + 1,
@@ -3415,67 +3485,18 @@ var SyncService = class {
           } else if (upperStatus === "CANCELLED" || upperStatus === "CANCEL") {
             mappedAppStatus = "Cancelled";
           }
-          const baseName = normalizeClientBaseName(clientName);
-          const incomingOrderId = normalizeText(row["OrderId"] || row["order_id"] || "");
-          const dupIdx = keptQuotes.findIndex((k) => {
-            if (k.sourceId === sourceId) return false;
-            const kBase = normalizeClientBaseName(k.clientName);
-            if (kBase !== baseName) return false;
-            return isSameQuoteDuplicate(
-              { base: baseName, date: quotationDate, price: quotationPrice, status: sourceStatus, orderId: incomingOrderId },
-              { base: kBase, date: k.quotationDate, price: k.quotationPrice, status: k.sourceStatus, orderId: k.orderId }
-            );
-          });
-          if (dupIdx !== -1) {
-            const existingKept = keptQuotes[dupIdx];
-            const p1Len = phoneObj.raw.replace(/\D/g, "").length;
-            const p2Len = existingKept.phoneRaw.replace(/\D/g, "").length;
-            if (p1Len > p2Len) {
-              skippedRows.push({
-                row_number: existingKept.rowIdx + 1,
-                source_id: existingKept.sourceId,
-                client_name: existingKept.clientName,
-                contact_number: existingKept.phoneDisplay || existingKept.phoneRaw,
-                reason: `Duplicate of ${clientName} (${phoneObj.display || phoneObj.raw}) - merged into complete record`,
-                raw: rows[existingKept.rowIdx]
-              });
-              keptQuotes[dupIdx] = {
-                sourceId,
-                clientName,
-                phoneRaw: phoneObj.raw,
-                phoneDisplay: phoneObj.display || phoneObj.normalized,
-                quotationDate,
-                quotationPrice,
-                poolDimensions,
-                sourceStatus,
-                orderId: incomingOrderId,
-                rowIdx: i
-              };
-            } else {
-              skippedRows.push({
-                row_number: i + 1,
-                source_id: sourceId,
-                client_name: clientName,
-                contact_number: phoneObj.display || phoneObj.raw,
-                reason: `Duplicate of ${existingKept.clientName} (${existingKept.phoneDisplay || existingKept.phoneRaw})`,
-                raw: row
-              });
-              unchangedCount++;
-              continue;
-            }
-          } else {
-            keptQuotes.push({
-              sourceId,
-              clientName,
-              phoneRaw: phoneObj.raw,
-              phoneDisplay: phoneObj.display || phoneObj.normalized,
-              quotationDate,
-              quotationPrice,
-              poolDimensions,
-              sourceStatus,
-              orderId: incomingOrderId,
-              rowIdx: i
+          const dupLoser = dedupeLosers.get(sourceId);
+          if (dupLoser) {
+            skippedRows.push({
+              row_number: i + 1,
+              source_id: sourceId,
+              client_name: clientName,
+              contact_number: phoneObj.display || phoneObj.raw,
+              reason: `Duplicate of ${dupLoser.winnerName} (${dupLoser.winnerPhone}) - merged into complete record`,
+              raw: row
             });
+            unchangedCount++;
+            continue;
           }
           const ageDaysForTemp = calculateQuotationAgeDays(quotationDate);
           let initialTemperature = mappedAppStatus === "Lost" || mappedAppStatus === "Cancelled" ? "cold" : ageDaysForTemp > 45 ? "cold" : ageDaysForTemp <= 7 && quotationPrice >= 1e6 ? "hot" : "warm";
@@ -3513,37 +3534,79 @@ var SyncService = class {
             } else if (upperStatus === "CANCELLED" || upperStatus === "CANCEL") {
               targetAppStatus = "Cancelled";
             }
+            const TERMINAL_SRC = ["WON", "LOST", "CANCELLED", "CANCEL"];
+            const normTerm = (s) => s === "CANCEL" ? "CANCELLED" : s;
+            const existingSrcUpper = (existingQuotation.source_status || "").trim().toUpperCase();
+            const existingSrcTerminal = TERMINAL_SRC.includes(existingSrcUpper);
+            const existingAppTerminal = ["Won", "Lost", "Cancelled"].includes(existingQuotation.app_status);
+            let statusConflict = false;
+            if (existingSrcTerminal && normTerm(upperStatus) !== normTerm(existingSrcUpper)) {
+              statusConflict = true;
+              skippedRows.push({
+                row_number: i + 1,
+                source_id: sourceId,
+                client_name: clientName,
+                contact_number: phoneObj.display || phoneObj.raw,
+                reason: `CONFLICT: sheet Status is "${sourceStatus}" but the CRM recorded "${existingQuotation.source_status}" (stage "${existingQuotation.app_status}"). Kept the recorded outcome and changed no status; review and correct it in one place.`,
+                raw: row
+              });
+              targetAppStatus = existingQuotation.app_status;
+            } else if (!existingSrcTerminal && !TERMINAL_SRC.includes(upperStatus) && existingAppTerminal) {
+              statusConflict = true;
+              skippedRows.push({
+                row_number: i + 1,
+                source_id: sourceId,
+                client_name: clientName,
+                contact_number: phoneObj.display || phoneObj.raw,
+                reason: `CONFLICT: app stage is "${existingQuotation.app_status}" but the sheet Status ("${sourceStatus}") and CRM source status ("${existingQuotation.source_status}") do not confirm it. Kept the recorded stage; review manually.`,
+                raw: row
+              });
+              targetAppStatus = existingQuotation.app_status;
+            }
             const incomingPhone = phoneObj.display || phoneObj.normalized;
             const safeContactNumber = isValidPhone(incomingPhone) ? incomingPhone : isValidPhone(existingQuotation.contact_number) ? existingQuotation.contact_number : "";
             const safeContactRaw = isValidPhone(incomingPhone) ? phoneObj.raw : isValidPhone(existingQuotation.contact_number) ? existingQuotation.contact_number_raw || phoneObj.raw : phoneObj.raw;
+            const sheetFieldUpdates = {
+              client_name: clientName,
+              quotation_price: quotationPrice,
+              sender_name: senderName,
+              pool_dimensions: poolDimensions,
+              pool_type: poolType,
+              contact_number: safeContactNumber,
+              contact_number_raw: safeContactRaw,
+              source_present: true
+            };
+            if (!statusConflict) {
+              sheetFieldUpdates.source_status = sourceStatus;
+              if (targetAppStatus !== existingQuotation.app_status) {
+                sheetFieldUpdates.app_status = targetAppStatus;
+              }
+            }
             const updOp = await db.runOp({ kind: "sync.update-quote", workspaceId, quotationIds: [existingQuotation.id] }, () => {
               const upd = db.updateQuotationSheetFields(
                 existingQuotation.id,
-                {
-                  client_name: clientName,
-                  quotation_price: quotationPrice,
-                  sender_name: senderName,
-                  pool_dimensions: poolDimensions,
-                  pool_type: poolType,
-                  contact_number: safeContactNumber,
-                  contact_number_raw: safeContactRaw,
-                  source_status: sourceStatus,
-                  app_status: targetAppStatus,
-                  source_last_seen_at: now,
-                  source_updated_at: now,
-                  source_present: true
-                },
+                sheetFieldUpdates,
                 workspaceId
               );
+              if (upd.changed) {
+                db.updateQuotationSheetFields(
+                  existingQuotation.id,
+                  { source_last_seen_at: now, source_updated_at: now },
+                  workspaceId
+                );
+              }
+              let appChanged = false;
               if (initialNotes && (!existingQuotation.internal_notes || !existingQuotation.internal_notes.includes(initialNotes))) {
                 const mergedNotes = existingQuotation.internal_notes ? `${existingQuotation.internal_notes}
 ${initialNotes}` : initialNotes;
                 db.updateQuotationAppFields(existingQuotation.id, { internal_notes: mergedNotes }, workspaceId);
+                appChanged = true;
               }
               if (!existingQuotation.location && inferredLocation) {
                 db.updateQuotationAppFields(existingQuotation.id, { location: inferredLocation }, workspaceId);
+                appChanged = true;
               }
-              return { changed: upd.changed };
+              return { changed: upd.changed || appChanged };
             });
             const changed = !!(updOp.result && updOp.result.changed);
             if (changed) {
