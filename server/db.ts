@@ -1191,15 +1191,23 @@ export class Database {
       this.store.clients.push(client);
     } else {
       // Only upgrade phone when incoming phone is valid (never overwrite valid phone with empty/truncated!)
+      let changed = false;
       if (!isValidPhone(client.phone) && safePhone) {
         client.phone = safePhone;
+        changed = true;
       }
       if (clientData.contact_number_raw && !client.contact_number_raw) {
         client.contact_number_raw = clientData.contact_number_raw;
+        changed = true;
       }
       if (!client.location && clientData.location) {
         client.location = clientData.location;
+        changed = true;
       }
+      // SAFE-SYNC: a pure match changes nothing, so it must not bump updated_at. The unconditional
+      // bump made every sync insert op rewrite the client row, and the next op on the same client
+      // then failed its optimistic-concurrency check (phantom "changed by someone else").
+      if (!changed) return client;
       client.updated_at = now;
     }
     this.saveStore();
@@ -1863,6 +1871,16 @@ export class Database {
     const ce = diff((before as any).calendar_events || [], (this.store as any).calendar_events || []);
     restore(); // local stays exactly as Supabase had it until the transaction commits
 
+    // SAFE-SYNC: a no-change operation sends nothing. Previously every op fired a crm_apply call even
+    // when its diff was empty (e.g. one per unchanged sheet row on every sync).
+    const emptyPlan =
+      !fu.upsert.length && !fu.removed.length && !ac.upsert.length &&
+      !qu.upsert.length && !qu.removed.length && !cl.upsert.length &&
+      !ce.upsert.length && !ce.removed.length;
+    if (emptyPlan) {
+      return { applied: true, replayed: false, result: (local === undefined ? null : local) as T | null };
+    }
+
     const plan = {
       workspace_id: ws,
       guards: o.guards || [],
@@ -1901,6 +1919,16 @@ export class Database {
     for (const row of [...fu.upsert, ...ac.upsert]) if ((row as any).quotation_id) touched.add((row as any).quotation_id);
     for (const q of qu.upsert) touched.add(q.id);
     await this.refreshScope(Array.from(touched));
+    // SAFE-SYNC: refreshScope only covers quotations/follow-ups/activities. Client rows committed by
+    // this op stayed stale in the local store, so the NEXT op touching the same client failed its
+    // _expect_updated_at check (phantom "changed by someone else", e.g. two new sheet quotes sharing
+    // one client: the second quote was never imported). Refresh committed client rows too.
+    const touchedClientIds = new Set<string>([...cl.upsert.map((r: any) => r.id as string), ...cl.removed]);
+    if (touchedClientIds.size) {
+      const cRes = await this.supabase.from('clients').select('*').in('id', Array.from(touchedClientIds));
+      if (cRes.error) throw new Error('Could not read current state from Supabase: ' + (cRes.error.message || cRes.error));
+      this.store.clients = this.store.clients.filter((c) => !touchedClientIds.has(c.id)).concat(((cRes.data as Client[]) || []));
+    }
     return { applied: !!data.applied, replayed: !!data.replayed, conflict: data.conflict || undefined, result: (data.result as T) ?? null, skippedFollowups: data.skipped_followups || [] } as any;
   }
 
