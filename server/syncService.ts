@@ -169,20 +169,54 @@ export class SyncService {
       const todayStr = now.split('T')[0];
       const seenSourceIds = new Set<string>();
 
-      // Tracking kept quotations in this sync run for deduplication
-      const keptQuotes: Array<{
-        sourceId: string;
-        quoteId?: string;
-        clientName: string;
-        phoneRaw: string;
-        phoneDisplay: string;
-        quotationDate: string;
-        quotationPrice: number;
-        poolDimensions: string;
-        sourceStatus: string;
-        orderId: string;
-        rowIdx: number;
-      }> = [];
+      // SAFE-SYNC: pre-pass - decide same-quotation duplicate winners BEFORE any database write,
+      // using the same identity rule as isSameQuoteDuplicate (base name + date + price + terminal
+      // outcome + order id) and the same tiebreak (strictly longer phone digits wins, first row otherwise).
+      const dedupeLosers = new Map<string, { winnerName: string; winnerPhone: string }>();
+      {
+        const termOf = (st?: string | null): string => {
+          const u = String(st || '').trim().toUpperCase();
+          return u === 'WON' || u === 'LOST' || u === 'CANCELLED' || u === 'CANCEL' ? (u === 'CANCEL' ? 'CANCELLED' : u) : '';
+        };
+        const groups = new Map<string, Array<{ sourceId: string; clientName: string; phoneRaw: string; phoneDisplay: string }>>();
+        for (let j = 0; j < rows.length; j++) {
+          const r = rows[j];
+          let rId = r[colMap['id']];
+          let rName = r[colMap['Client Name']];
+          let rContact = r[colMap['Contact Number']];
+          let rPrice = r[colMap['Quotation Price']];
+          const rDims = r[colMap['Pool Dimensions']];
+          if (!rName && rId && typeof rId === 'string' && rId.includes('_')) {
+            const parts = rId.split('_');
+            rName = parts[0];
+            if (!rContact && parts[1]) rContact = parts[1];
+          }
+          if (!rPrice && rDims && /^\d+$/.test(String(rDims).trim())) rPrice = rDims;
+          const sid = normalizeText(rId);
+          const nm = normalizeText(rName);
+          if (!sid || !nm) continue;
+          const ph = normalizePhone(rContact);
+          if (isTrialRecord(nm, ph.normalized, ph.raw)) continue;
+          if (/^test[\s-]*only\b/i.test(nm)) continue; // self-labelled synthetic rows are not dedupe candidates either
+          const date = normalizeDate(r[colMap['Timestamp']]);
+          const price = normalizePrice(rPrice);
+          if (!date || !(Number(price) > 0)) continue; // isSameQuoteDuplicate never merges without date+price
+          const key = [normalizeClientBaseName(nm), date, String(price), termOf(normalizeText(r[colMap['Status']]) || 'SENT'), normalizeText(r['OrderId'] || r['order_id'] || '')].join('|');
+          if (!groups.has(key)) groups.set(key, []);
+          groups.get(key)!.push({ sourceId: sid, clientName: nm, phoneRaw: ph.raw, phoneDisplay: ph.display || ph.normalized });
+        }
+        for (const g of groups.values()) {
+          if (g.length < 2) continue;
+          let win = g[0];
+          for (const cand of g.slice(1)) {
+            if (cand.phoneRaw.replace(/\D/g, '').length > win.phoneRaw.replace(/\D/g, '').length) win = cand;
+          }
+          for (const cand of g) {
+            if (cand === win) continue;
+            dedupeLosers.set(cand.sourceId, { winnerName: win.clientName, winnerPhone: win.phoneDisplay || win.phoneRaw });
+          }
+        }
+      }
 
       // Configured follow-up intervals
       const followupDaysConfig = (settings.followup_days || '3,7,14,21,30')
@@ -254,6 +288,23 @@ export class SyncService {
           const quotationPrice = normalizePrice(rawPrice);
           const phoneObj = normalizePhone(rawContact);
 
+          // SAFE-SYNC: self-labelled synthetic rows are never imported as business data. Exact, traceable
+          // rule: the row's own Client Name declares it, matching how the Nov 27 2026 quote-email
+          // automation test row was deliberately labelled and disclosed to the user ("one clearly
+          // labelled TEST ONLY entry in the quote log"). Unlike the trial filter below, this never
+          // deletes anything; no matching CRM record exists.
+          if (/^test[\s-]*only\b/i.test(clientName)) {
+            skippedRows.push({
+              row_number: i + 1,
+              source_id: sourceId,
+              client_name: clientName,
+              contact_number: phoneObj.display || phoneObj.raw,
+              reason: 'Test record (row declares "TEST ONLY" in its name); not imported',
+              raw: row,
+            });
+            continue;
+          }
+
           // Trial filter (origin of this rule unverified: a code comment, not recorded user evidence): don't show "Valued Client" or anyone with 9650081896 in the contact number as they are just trials
           if (isTrialRecord(clientName, phoneObj.normalized, phoneObj.raw)) {
             skippedRows.push({
@@ -291,73 +342,22 @@ export class SyncService {
 
           // Same-quotation dedupe. Origin: agent audit item 6 of Sep 29 2026 (agent-authored, not an explicit user instruction).
           // Merges only identical quotations (name + date + price + outcome + order id); a shared phone alone never merges.
-          const baseName = normalizeClientBaseName(clientName);
-          const incomingOrderId = normalizeText(row['OrderId'] || row['order_id'] || '');
-          const dupIdx = keptQuotes.findIndex((k) => {
-            if (k.sourceId === sourceId) return false;
-            const kBase = normalizeClientBaseName(k.clientName);
-            if (kBase !== baseName) return false;
-            // Same quotation only when base name, date and price all match (a shared phone alone is not enough)
-            return isSameQuoteDuplicate(
-              { base: baseName, date: quotationDate, price: quotationPrice, status: sourceStatus, orderId: incomingOrderId },
-              { base: kBase, date: k.quotationDate, price: k.quotationPrice, status: k.sourceStatus, orderId: k.orderId }
-            );
-          });
-
-          if (dupIdx !== -1) {
-            const existingKept = keptQuotes[dupIdx];
-            const p1Len = (phoneObj.raw.replace(/\D/g, '')).length;
-            const p2Len = (existingKept.phoneRaw.replace(/\D/g, '')).length;
-
-            if (p1Len > p2Len) {
-              // Current row has a better / more complete phone (e.g. 10 digits instead of prefix)
-              skippedRows.push({
-                row_number: existingKept.rowIdx + 1,
-                source_id: existingKept.sourceId,
-                client_name: existingKept.clientName,
-                contact_number: existingKept.phoneDisplay || existingKept.phoneRaw,
-                reason: `Duplicate of ${clientName} (${phoneObj.display || phoneObj.raw}) - merged into complete record`,
-                raw: rows[existingKept.rowIdx],
-              });
-              // Replace in keptQuotes (post-sync sanitizeAndDeduplicateStore safely migrates follow-ups & activities before removing duplicates)
-              keptQuotes[dupIdx] = {
-                sourceId,
-                clientName,
-                phoneRaw: phoneObj.raw,
-                phoneDisplay: phoneObj.display || phoneObj.normalized,
-                quotationDate,
-                quotationPrice,
-                poolDimensions,
-                sourceStatus,
-                orderId: incomingOrderId,
-                rowIdx: i,
-              };
-            } else {
-              // Existing kept record is better or equal; skip this duplicate row
-              skippedRows.push({
-                row_number: i + 1,
-                source_id: sourceId,
-                client_name: clientName,
-                contact_number: phoneObj.display || phoneObj.raw,
-                reason: `Duplicate of ${existingKept.clientName} (${existingKept.phoneDisplay || existingKept.phoneRaw})`,
-                raw: row,
-              });
-              unchangedCount++;
-              continue;
-            }
-          } else {
-            keptQuotes.push({
-              sourceId,
-              clientName,
-              phoneRaw: phoneObj.raw,
-              phoneDisplay: phoneObj.display || phoneObj.normalized,
-              quotationDate,
-              quotationPrice,
-              poolDimensions,
-              sourceStatus,
-              orderId: incomingOrderId,
-              rowIdx: i,
+          // SAFE-SYNC: duplicate losers were decided up front (before any database write). The previous
+          // version applied rows to the CRM as it read them and retroactively labelled earlier rows as
+          // merged, so a duplicate could be created/updated in the CRM while the sync report claimed it
+          // had been skipped.
+          const dupLoser = dedupeLosers.get(sourceId);
+          if (dupLoser) {
+            skippedRows.push({
+              row_number: i + 1,
+              source_id: sourceId,
+              client_name: clientName,
+              contact_number: phoneObj.display || phoneObj.raw,
+              reason: `Duplicate of ${dupLoser.winnerName} (${dupLoser.winnerPhone}) - merged into complete record`,
+              raw: row,
             });
+            unchangedCount++;
+            continue;
           }
 
           const ageDaysForTemp = calculateQuotationAgeDays(quotationDate);
@@ -417,6 +417,44 @@ export class SyncService {
               targetAppStatus = 'Cancelled';
             }
 
+            // SAFE-SYNC: terminal-outcome conflict guard. A terminal source status (WON/LOST/CANCELLED)
+            // is a recorded business outcome. The sheet moving away from it, or to a different terminal
+            // value, is a conflict a human resolves; sync must not silently rewrite it (the previous
+            // version turned a recorded WON back into SENT while the app kept "Won", leaving a
+            // contradictory record). Conflicts are reported in the sync run's skipped_rows, which the
+            // Settings sync history shows; the recorded CRM outcome is kept.
+            const TERMINAL_SRC = ['WON', 'LOST', 'CANCELLED', 'CANCEL'];
+            const normTerm = (s: string) => (s === 'CANCEL' ? 'CANCELLED' : s);
+            const existingSrcUpper = (existingQuotation.source_status || '').trim().toUpperCase();
+            const existingSrcTerminal = TERMINAL_SRC.includes(existingSrcUpper);
+            const existingAppTerminal = ['Won', 'Lost', 'Cancelled'].includes(existingQuotation.app_status as string);
+            let statusConflict = false;
+            if (existingSrcTerminal && normTerm(upperStatus) !== normTerm(existingSrcUpper)) {
+              statusConflict = true;
+              skippedRows.push({
+                row_number: i + 1,
+                source_id: sourceId,
+                client_name: clientName,
+                contact_number: phoneObj.display || phoneObj.raw,
+                reason: `CONFLICT: sheet Status is "${sourceStatus}" but the CRM recorded "${existingQuotation.source_status}" (stage "${existingQuotation.app_status}"). Kept the recorded outcome and changed no status; review and correct it in one place.`,
+                raw: row,
+              });
+              targetAppStatus = existingQuotation.app_status;
+            } else if (!existingSrcTerminal && !TERMINAL_SRC.includes(upperStatus) && existingAppTerminal) {
+              // Neither the sheet nor the CRM source status confirms the recorded terminal app stage
+              // (a contradictory record, e.g. left behind by the old sync). Flag it; change nothing.
+              statusConflict = true;
+              skippedRows.push({
+                row_number: i + 1,
+                source_id: sourceId,
+                client_name: clientName,
+                contact_number: phoneObj.display || phoneObj.raw,
+                reason: `CONFLICT: app stage is "${existingQuotation.app_status}" but the sheet Status ("${sourceStatus}") and CRM source status ("${existingQuotation.source_status}") do not confirm it. Kept the recorded stage; review manually.`,
+                raw: row,
+              });
+              targetAppStatus = existingQuotation.app_status;
+            }
+
             // NEVER overwrite an existing valid 10-digit contact_number with an empty/truncated sheet phone
             const incomingPhone = phoneObj.display || phoneObj.normalized;
             const safeContactNumber = isValidPhone(incomingPhone)
@@ -430,41 +468,67 @@ export class SyncService {
               ? existingQuotation.contact_number_raw || phoneObj.raw
               : phoneObj.raw;
 
+            // SAFE-SYNC: write only when the sheet row actually differs from the CRM record. The previous
+            // version bumped source_updated_at on every row every sync (146/146 "updated"), which masked
+            // real changes in sync history and collided with concurrent edits (phantom conflicts).
+            // Timestamps are deliberately NOT passed here: they are stamped below only when a real field
+            // changed, and runOp skips the database call entirely when nothing changed, so a no-change
+            // row costs no write. The comparison happens inside runOp against freshly read database
+            // state (never against the in-memory sanitized view), so derived-view artifacts cannot
+            // trigger or suppress writes.
+            const sheetFieldUpdates: Record<string, any> = {
+              client_name: clientName,
+              quotation_price: quotationPrice,
+              sender_name: senderName,
+              pool_dimensions: poolDimensions,
+              pool_type: poolType,
+              contact_number: safeContactNumber,
+              contact_number_raw: safeContactRaw,
+              source_present: true,
+            };
+            if (!statusConflict) {
+              sheetFieldUpdates.source_status = sourceStatus;
+              // Only a terminal sheet outcome changes app_status at sync time. Sending the locally
+              // derived stage back on every write would pin date-dependent derivations into the
+              // database as a sync side effect; they are re-derived in memory on every load anyway.
+              if (targetAppStatus !== existingQuotation.app_status) {
+                sheetFieldUpdates.app_status = targetAppStatus;
+              }
+            }
+
             // All field updates for this row are one atomic write that sends only the changed fields
             // and refuses (instead of overwriting) if the quote changed since it was read.
             const updOp = await db.runOp({ kind: 'sync.update-quote', workspaceId, quotationIds: [existingQuotation.id] }, () => {
             const upd = db.updateQuotationSheetFields(
               existingQuotation.id,
-              {
-                client_name: clientName,
-                quotation_price: quotationPrice,
-                sender_name: senderName,
-                pool_dimensions: poolDimensions,
-                pool_type: poolType,
-                contact_number: safeContactNumber,
-                contact_number_raw: safeContactRaw,
-                source_status: sourceStatus,
-                app_status: targetAppStatus,
-                source_last_seen_at: now,
-                source_updated_at: now,
-                source_present: true,
-              },
+              sheetFieldUpdates,
               workspaceId
             );
+            if (upd.changed) {
+              // Stamp the source-sync timestamps only when a real field changed.
+              db.updateQuotationSheetFields(
+                existingQuotation.id,
+                { source_last_seen_at: now, source_updated_at: now },
+                workspaceId
+              );
+            }
 
             // Preserve any note text rescued from sheet date columns without overwriting existing CRM notes
+            let appChanged = false;
             if (initialNotes && (!existingQuotation.internal_notes || !existingQuotation.internal_notes.includes(initialNotes))) {
               const mergedNotes = existingQuotation.internal_notes
                 ? `${existingQuotation.internal_notes}\n${initialNotes}`
                 : initialNotes;
               db.updateQuotationAppFields(existingQuotation.id, { internal_notes: mergedNotes }, workspaceId);
+              appChanged = true;
             }
 
             if (!existingQuotation.location && inferredLocation) {
               db.updateQuotationAppFields(existingQuotation.id, { location: inferredLocation }, workspaceId);
+              appChanged = true;
             }
 
-              return { changed: upd.changed };
+              return { changed: upd.changed || appChanged };
             });
             const changed = !!(updOp.result && (updOp.result as any).changed);
             if (changed) {
