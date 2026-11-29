@@ -2559,8 +2559,61 @@ export class Database {
     return this.store.sync_runs.filter((r) => r.workspace_id === workspaceId);
   }
 
-  public getSyncStatus(workspaceId = DEFAULT_WORKSPACE_ID) {
-    const latest = this.getLatestSyncRun(workspaceId);
+  // Durable sync-run receipts. The local store is an ephemeral per-instance JSON file, so on
+  // serverless cold starts sync_runs (including skip/conflict receipts) vanish. Each finished run
+  // is persisted once through the existing crm_apply RPC as a no-business-write op
+  // (kind 'sync.run-summary', deterministic op_id 'sync-run:<run id>' = exactly-once), and status
+  // and history read back from crm_ops, falling back to the in-memory store when no receipt exists.
+  public async persistSyncRun(run: SyncRun): Promise<SyncRun> {
+    let persisted = false;
+    let error: string | null = null;
+    if (!this.supabase || !this.isSupabaseConnected) {
+      error = 'Supabase not connected';
+    } else {
+      try {
+        const r = await this.supabase.rpc('crm_apply', {
+          p_op_id: 'sync-run:' + run.id,
+          p_kind: 'sync.run-summary',
+          p_plan: { workspace_id: run.workspace_id, result: JSON.parse(JSON.stringify(run)) },
+        });
+        if (r.error) error = r.error.message || String(r.error);
+        else persisted = true;
+      } catch (e: any) {
+        error = e?.message || String(e);
+      }
+    }
+    const flagged: SyncRun = { ...run, history_persisted: persisted, history_error: persisted ? null : error };
+    const idx = this.store.sync_runs.findIndex((x) => x.id === run.id && x.workspace_id === run.workspace_id);
+    if (idx >= 0) {
+      this.store.sync_runs[idx] = flagged;
+      this.saveStore();
+    }
+    if (!persisted) console.error('Sync run receipt NOT persisted (history lost on cold start):', error);
+    return flagged;
+  }
+
+  private receiptToRun(row: any): SyncRun | null {
+    const run = row?.result?.result;
+    if (!run || !run.id || !run.started_at) return null;
+    return { ...run, history_persisted: true, history_error: null };
+  }
+
+  private async getDurableSyncRuns(workspaceId = DEFAULT_WORKSPACE_ID): Promise<SyncRun[]> {
+    if (!this.supabase || !this.isSupabaseConnected) return [];
+    const { data, error } = await this.supabase
+      .from('crm_ops')
+      .select('op_id,result,created_at')
+      .eq('kind', 'sync.run-summary')
+      .eq('workspace_id', workspaceId)
+      .order('created_at', { ascending: false })
+      .limit(50);
+    if (error) throw new Error('Could not read sync history from Supabase: ' + (error.message || error));
+    return ((data || []).map((r) => this.receiptToRun(r)).filter(Boolean) as SyncRun[]);
+  }
+
+  public async getSyncStatus(workspaceId = DEFAULT_WORKSPACE_ID) {
+    const durable = await this.getDurableSyncRuns(workspaceId);
+    const latest = durable[0] || this.getLatestSyncRun(workspaceId);
     const settings = this.getSettings(workspaceId);
     return {
       latestRun: latest,
@@ -2570,7 +2623,9 @@ export class Database {
     };
   }
 
-  public getSyncHistory(workspaceId = DEFAULT_WORKSPACE_ID): SyncRun[] {
+  public async getSyncHistory(workspaceId = DEFAULT_WORKSPACE_ID): Promise<SyncRun[]> {
+    const durable = await this.getDurableSyncRuns(workspaceId);
+    if (durable.length) return durable;
     return this.getSyncRuns(workspaceId);
   }
 
