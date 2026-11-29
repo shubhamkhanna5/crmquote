@@ -172,6 +172,10 @@ export interface SyncRun {
   records_failed: number;
   status: 'running' | 'completed' | 'completed_with_errors' | 'failed';
   error_message?: string | null;
+  // Durable receipt visibility: true once the run receipt is stored in Supabase (crm_ops),
+  // false with history_error when the receipt write failed (business result still stands).
+  history_persisted?: boolean;
+  history_error?: string | null;
   error_details?: Array<{
     source_id?: string;
     client_name?: string;

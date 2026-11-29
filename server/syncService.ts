@@ -651,17 +651,19 @@ export class SyncService {
         workspaceId
       );
 
-      return completedRun;
+      return await db.persistSyncRun(completedRun);
     } catch (fatalErr: any) {
       console.error('Fatal sync failure:', fatalErr);
-      return db.updateSyncRun(
-        syncRun.id,
-        {
-          completed_at: new Date().toISOString(),
-          status: 'failed',
-          error_message: fatalErr.message || 'Fatal synchronization failure',
-        },
-        workspaceId
+      return await db.persistSyncRun(
+        db.updateSyncRun(
+          syncRun.id,
+          {
+            completed_at: new Date().toISOString(),
+            status: 'failed',
+            error_message: fatalErr.message || 'Fatal synchronization failure',
+          },
+          workspaceId
+        )
       );
     }
   }
