@@ -121,7 +121,7 @@ export const RecordActionModal: React.FC<RecordActionModalProps> = ({
           temperature: finalTemp,
           app_status: targetStatus,
           nextAction:
-            nextActionOption === 'none'
+            (nextActionOption === 'none' || targetStatus === 'Won')
               ? { type: 'none' }
               : {
                   type: nextActionOption,
@@ -168,7 +168,7 @@ export const RecordActionModal: React.FC<RecordActionModalProps> = ({
         });
 
         // Schedule next follow-up if opted
-        if (nextActionOption !== 'none') {
+        if (nextActionOption !== 'none' && targetStatus !== 'Won') {
           let scheduleDate = customDate;
           let scheduleTime = customTime;
           if (nextActionOption === 'tomorrow') {
@@ -470,7 +470,7 @@ export const RecordActionModal: React.FC<RecordActionModalProps> = ({
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2">
             <div className="flex items-center justify-between">
               <label className="text-xs font-bold uppercase tracking-wider text-slate-700">
-                5. Quotation Stage
+                5. Quotation Stage (tap Converted ✓ if the order is done, no more follow-ups)
               </label>
               <span className="text-[11px] text-slate-500 font-mono">Current: {quotation.app_status}</span>
             </div>
