@@ -232,6 +232,7 @@ export const FollowUpDoneModal: React.FC<FollowUpDoneModalProps> = ({
     followup?.type === 'WhatsApp' ? 'Sent quotation/specs' : 'Spoke to client'
   );
   const [notes, setNotes] = useState('');
+  const [orderConverted, setOrderConverted] = useState(false);
   const [nextActionType, setNextActionType] = useState<
     'tomorrow' | '3_days' | '7_days' | 'custom' | 'none'
   >('7_days');
@@ -358,7 +359,7 @@ export const FollowUpDoneModal: React.FC<FollowUpDoneModalProps> = ({
     setIsSubmitting(true);
     try {
       const finalTemp = selectedOutcome === 'Not interested' ? 'cold' : temperature;
-      const finalStatus = deriveStageForOutcome(selectedOutcome, quoteData?.app_status);
+      const finalStatus = orderConverted ? 'Won' : deriveStageForOutcome(selectedOutcome, quoteData?.app_status);
 
       await onSave({
         outcome: selectedOutcome,
@@ -366,7 +367,7 @@ export const FollowUpDoneModal: React.FC<FollowUpDoneModalProps> = ({
         temperature: finalTemp,
         app_status: finalStatus,
         nextAction:
-          nextActionType === 'none'
+          nextActionType === 'none' || orderConverted
             ? { type: 'none' }
             : {
                 type: nextActionType,
@@ -494,6 +495,18 @@ export const FollowUpDoneModal: React.FC<FollowUpDoneModalProps> = ({
 
         {/* Scrollable Form Body */}
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto px-4 py-4 sm:px-5 space-y-5">
+          <label className="flex items-start gap-2.5 rounded-xl border border-emerald-300 bg-emerald-50 p-3 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={orderConverted}
+              onChange={(e) => setOrderConverted(e.target.checked)}
+              className="mt-0.5 h-4 w-4 accent-emerald-600"
+            />
+            <span className="text-xs font-bold text-emerald-900">
+              Order converted, stop all follow-ups
+              <span className="block font-medium text-emerald-800/80">No more follow-up texts will go to this person.</span>
+            </span>
+          </label>
           {/* 1. Outcome Selection */}
           <div>
             <div className="flex items-center justify-between mb-2">
