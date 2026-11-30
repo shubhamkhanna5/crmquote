@@ -594,6 +594,25 @@ export const QuotationDetailModal: React.FC<QuotationDetailModalProps> = ({
               </button>
             </div>
 
+            {q.app_status !== 'Won' ? (
+              <button
+                type="button"
+                onClick={() => {
+                  if (window.confirm('Mark this order as converted? No more follow-up texts will go to this person.')) {
+                    handleQuickSetStatus('Won');
+                  }
+                }}
+                className="w-full flex items-center justify-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 py-2.5 px-3 text-xs font-bold text-emerald-800 transition active:scale-95"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                <span>Order converted, stop follow-ups</span>
+              </button>
+            ) : (
+              <div className="w-full rounded-xl border border-emerald-300 bg-emerald-50 py-2.5 px-3 text-xs font-bold text-emerald-800 text-center">
+                ✓ Order converted, no more follow-up texts
+              </div>
+            )}
+
             <QuotePdfCard activities={data.activities} crmPrice={q.quotation_price} />
 
             {/* Always-Visible Activity & Follow-Up History */}
