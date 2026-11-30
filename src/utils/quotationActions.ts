@@ -23,7 +23,7 @@ export const STAGE_OPTIONS: { status: AppStatus; label: string; color: string }[
   { status: 'Active', label: 'Active', color: 'bg-cyan-50 text-cyan-800 border-cyan-300' },
   { status: 'In Discussion', label: 'In Discussion', color: 'bg-blue-50 text-blue-800 border-blue-300' },
   { status: 'Waiting for Client', label: 'Waiting', color: 'bg-amber-50 text-amber-800 border-amber-300' },
-  { status: 'Won', label: 'Won', color: 'bg-emerald-100 text-emerald-800 border-emerald-300' },
+  { status: 'Won', label: 'Converted ✓', color: 'bg-emerald-100 text-emerald-800 border-emerald-300' },
   { status: 'Lost', label: 'Lost', color: 'bg-rose-100 text-rose-800 border-rose-300' },
 ];
 
