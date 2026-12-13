@@ -1,4 +1,5 @@
 {
+  "buildCommand": "npx esbuild server/vercelHandler.ts --bundle --platform=node --format=esm --packages=external --outfile=api/index.js && npm run build",
   "rewrites": [
     {
       "source": "/api",
