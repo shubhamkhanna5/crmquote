@@ -55,7 +55,18 @@ export default function handler(req: Request & { query?: Record<string, any> }, 
       res.setHeader('Cache-Control', 'no-store');
       void SyncService.fetchSheetCsv(process.env.GOOGLE_SHEET_ID?.trim() || '', process.env.GOOGLE_SHEET_GID?.trim() || '0')
         .then(() => res.status(200).json({ ready: true }))
-        .catch(() => res.status(503).json({ ready: false }));
+        .catch((error: unknown) => {
+          const text = error instanceof Error ? error.message : '';
+          const reason = text.startsWith('Private Google Sheets reader is not configured') ? 'missing_config'
+            : text.startsWith('Google service account authentication failed') ? 'google_auth'
+            : text.includes('(HTTP 403)') ? 'google_permission_or_api_disabled'
+            : text.includes('(HTTP 404)') ? 'google_sheet_not_found'
+            : text.includes('tab was not found') ? 'tab_not_found'
+            : text.includes('tab has no rows') ? 'empty_tab'
+            : text.startsWith('This sync may read only') ? 'wrong_configured_target'
+            : 'reader_error';
+          return res.status(503).json({ ready: false, reason });
+        });
       return;
     }
     customReq.url = resolvedUrl;
