@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express';
 import { createExpressApp } from './app';
+import { SyncService } from './syncService';
 
 let appInstance: ReturnType<typeof createExpressApp> | null = null;
 
@@ -50,6 +51,13 @@ export default function handler(req: Request & { query?: Record<string, any> }, 
       }
     }
 
+    if (resolvedUrl === '/api/health/private-sheet-reader' && process.env.VERCEL_ENV === 'preview' && req.method === 'GET') {
+      res.setHeader('Cache-Control', 'no-store');
+      void SyncService.fetchSheetCsv(process.env.GOOGLE_SHEET_ID?.trim() || '', process.env.GOOGLE_SHEET_GID?.trim() || '0')
+        .then(() => res.status(200).json({ ready: true }))
+        .catch(() => res.status(503).json({ ready: false }));
+      return;
+    }
     customReq.url = resolvedUrl;
     const app = getApp();
     return app(req, res);
