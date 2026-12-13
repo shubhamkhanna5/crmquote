@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createSign } from 'node:crypto';
 import Papa from 'papaparse';
 import { db, DEFAULT_WORKSPACE_ID } from './db';
 import {
@@ -43,41 +43,50 @@ const stableQuoteId = (ws: string, sourceId: string): string => {
 };
 
 export class SyncService {
-  /**
-   * Fetches raw CSV from Google Sheet URL or custom content
-   */
+  /** Read only the configured quote file, through the authenticated Sheets API. */
   public static async fetchSheetCsv(sheetId: string, gid = '0'): Promise<string> {
-    const url = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
-      sheetId
-    )}/export?format=csv&gid=${encodeURIComponent(gid)}`;
-
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 15000);
-
-    try {
-      const response = await fetch(url, {
-        headers: {
-          'User-Agent': 'Quotation-FollowUp-Manager/1.0',
-          Accept: 'text/csv, text/plain, */*',
-        },
-        signal: controller.signal,
-      });
-
-      if (!response.ok) {
-        throw new Error(
-          `Google Sheets responded with HTTP ${response.status}: ${response.statusText}. Please verify that the sheet is shared or accessible.`
-        );
-      }
-
-      return await response.text();
-    } catch (err: any) {
-      if (err.name === 'AbortError') {
-        throw new Error('Google Sheets request timed out after 15 seconds.');
-      }
-      throw err;
-    } finally {
-      clearTimeout(timeout);
+    const approvedSheet = process.env.GOOGLE_SHEET_ID?.trim();
+    const approvedGid = process.env.GOOGLE_SHEET_GID?.trim() || '0';
+    const account = process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL?.trim();
+    const key = process.env.GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY?.replace(/\\n/g, '\n').trim();
+    if (!approvedSheet || !account || !key) {
+      throw new Error('Private Google Sheets reader is not configured.');
     }
+    if (sheetId !== approvedSheet || gid !== approvedGid || !/^\d+$/.test(gid)) {
+      throw new Error('This sync may read only the configured quote spreadsheet.');
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
+    const tokenHost = 'https://oauth2.googleapis.com/token';
+    const assertion = `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode({
+      iss: account, scope: 'https://www.googleapis.com/auth/spreadsheets.readonly',
+      aud: tokenHost, iat: now, exp: now + 300,
+    })}`;
+    const signature = createSign('RSA-SHA256').update(assertion).sign(key, 'base64url');
+    const signal = AbortSignal.timeout(15000);
+    const tokenResponse = await fetch(tokenHost, {
+      method: 'POST',
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: `${assertion}.${signature}`,
+      }),
+      signal,
+    });
+    if (!tokenResponse.ok) throw new Error(`Google service account authentication failed (HTTP ${tokenResponse.status}).`);
+    const { access_token: token } = await tokenResponse.json();
+    if (typeof token !== 'string' || !token) throw new Error('Google did not return an access token.');
+    const api = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(approvedSheet)}`;
+    const headers = { Authorization: `Bearer ${token}` };
+    const meta = await fetch(`${api}?fields=sheets.properties(sheetId,title)`, { headers, signal });
+    if (!meta.ok) throw new Error(`Private quote sheet is not readable (HTTP ${meta.status}).`);
+    const { sheets } = await meta.json();
+    const tab = sheets?.find((entry: any) => String(entry.properties?.sheetId) === gid)?.properties?.title;
+    if (typeof tab !== 'string') throw new Error('The configured quote tab was not found.');
+    const range = encodeURIComponent(`'${tab.replace(/'/g, "''")}'`);
+    const response = await fetch(`${api}/values/${range}?valueRenderOption=FORMATTED_VALUE`, { headers, signal });
+    if (!response.ok) throw new Error(`Private quote tab is not readable (HTTP ${response.status}).`);
+    const { values } = await response.json();
+    if (!Array.isArray(values) || values.length === 0) throw new Error('The quote tab has no rows.');
+    return Papa.unparse(values);
   }
 
   /**
